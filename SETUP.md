@@ -109,3 +109,5 @@ To update the app in the future:
 ## Need Help?
 This app was built with HTML, CSS, and JavaScript.
 Bring any questions or desired changes to Claude and we'll update it together!
+
+Last updated: December 30, 2026
