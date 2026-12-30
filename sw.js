@@ -1,7 +1,7 @@
 // Service Worker — Mane Frame Salon App
 // v9 — Stable updates, no false positives
 
-const CACHE_NAME = 'salon-books-v1798663018';
+const CACHE_NAME = 'salon-books-v1798663750';
 
 // All the files our app needs to work offline
 const FILES_TO_CACHE = [
@@ -40,7 +40,7 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(
     caches.keys().then(keys =>
-      Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
+      Promise.all(keys.filter(k => k.startsWith('salon-books-') && k !== CACHE_NAME).map(k => caches.delete(k)))
     )
   );
   // Take control of all pages immediately (don't wait for reload)
