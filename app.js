@@ -1073,7 +1073,7 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
     let outstanding = 0;
     let overdueCount = 0;
     
-    allRenters.forEach(r => {
+    allRenters.filter(r => rentedInWeek(r, lastWS)).forEach(r => {
       ensureRateHistory(r);
       const rate = getRateForWeek(r, lastWS);
       const pmt = allRentPmts.find(p => p.renterId === r.id && p.weekStart === lastWS);
@@ -1216,7 +1216,8 @@ async function buildDashboard() {
     // ---- Gather all data ----
     const allTxns    = await db.transactions.toArray();
     const allSums    = await db.dailySummary.toArray();
-    const allRenters = await db.renters.where('status').equals('active').toArray();
+    const everyRenter = await db.renters.toArray(); // includes former renters
+    const allRenters = everyRenter.filter(isCurrentRenter);
     const allRentPmts = await db.rentPayments.toArray();
 
     // Employee income categories (excluded from personal service metrics)
@@ -1373,7 +1374,8 @@ async function buildDashboard() {
     const rentCollected = weekRentPmts.reduce((s,p) => s + (p.amount||0), 0);
     // Renters on a rent-free vacation week owe nothing, so exclude them from Expected
     const vacationRenterIds = new Set(weekRentPmts.filter(p => p.vacation).map(p => p.renterId));
-    const rentExpected  = allRenters.reduce((s,r) => s + (vacationRenterIds.has(r.id) ? 0 : getRateForWeek(r, rentDisplayWS)), 0);
+    const weekRenters   = everyRenter.filter(r => rentedInWeek(r, rentDisplayWS));
+    const rentExpected  = weekRenters.reduce((s,r) => s + (vacationRenterIds.has(r.id) ? 0 : getRateForWeek(r, rentDisplayWS)), 0);
     const rentersPaid   = new Set(weekRentPmts.map(p => p.renterId)).size;
     const rentOutstanding = Math.max(0, rentExpected - rentCollected);
     const rentWeekLabel = 'Last Week';
@@ -1443,17 +1445,20 @@ async function buildDashboard() {
     });
 
     // YTD rent collection summary - only for current month
-    if (isCurrentMonth && allRenters.length > 0) {
+    if (isCurrentMonth && everyRenter.length > 0) {
       let ytdExpected = 0;
       let ytdCollected = 0;
       const yearStart = `${viewYear}-01-01`;
       
-      allRenters.forEach(r => {
+      // Includes former renters up to their end date, because their payments
+      // are part of the collected total. Rent-free weeks are not expected.
+      everyRenter.forEach(r => {
         ensureRateHistory(r);
         const startLimit = r.startDate && r.startDate > yearStart ? getWeekStart(r.startDate) : getWeekStart(yearStart);
+        const freeWeeks = new Set(allRentPmts.filter(p => p.renterId === r.id && p.vacation).map(p => p.weekStart));
         let wk = startLimit;
         while (wk <= prevWS) {
-          ytdExpected += getRateForWeek(r, wk);
+          if (rentedInWeek(r, wk) && !freeWeeks.has(wk)) ytdExpected += getRateForWeek(r, wk);
           wk = addDays(wk, 7);
         }
       });
@@ -1608,7 +1613,7 @@ async function buildDashboard() {
 
     // == SMART INSIGHTS ==
     if (isCurrentMonth) {
-      const smartInsights = generateSmartInsights(allTxns, [], allRenters, allRentPmts);
+      const smartInsights = generateSmartInsights(allTxns, [], everyRenter, allRentPmts);
       if (smartInsights.length > 0) {
         html += `
         <div style="padding:0 16px;margin-bottom:12px;">
@@ -1743,7 +1748,7 @@ async function buildDashboard() {
     </div>`;
 
     // == RENT SNAPSHOT ==
-    if (allRenters.length > 0) {
+    if (weekRenters.length > 0) {
       html += `
       <div style="padding:0 16px;margin-bottom:8px;">
         <div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);font-weight:600;margin-bottom:10px;">🏠 Booth Rent ${rentWeekLabel}</div>
@@ -1754,7 +1759,7 @@ async function buildDashboard() {
             <div style="font-size:22px;font-weight:700;color:var(--success);">${fmt(rentCollected)}</div>
             <div style="font-size:13px;color:var(--text-muted);">of ${fmt(rentExpected)}</div>
           </div>
-          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${rentersPaid} of ${allRenters.length} renters paid</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">${rentersPaid} of ${weekRenters.length} renters paid</div>
         </div>
         <div style="font-size:13px;font-weight:600;padding:4px 10px;border-radius:8px;background:${rentOutstanding > 0 ? '#FDE8E8' : '#E8F5E8'};color:${rentOutstanding > 0 ? 'var(--danger)' : 'var(--success)'};">
           ${rentOutstanding > 0 ? fmt(rentOutstanding) + ' due' : '✓ All paid'}
@@ -7066,7 +7071,15 @@ async function runBoothRentReport() {
     const rangeStart = effectiveStart > `${year}-01-01` ? effectiveStart : `${year}-01-01`;
     const currentWS = getWeekStart(todayStr());
     const lastCompletedWS = addDays(currentWS, -7);
-    const rangeEnd = `${year}-12-31` < lastCompletedWS ? `${year}-12-31` : lastCompletedWS;
+    // Last week whose Saturday due date falls in this year (a week that straddles
+    // New Year's belongs to the year it is due in, not both)
+    let lastYearWS = getWeekStart(`${year}-12-31`);
+    if (getWeekDue(lastYearWS) > `${year}-12-31`) lastYearWS = addDays(lastYearWS, -7);
+    let rangeEnd = lastYearWS < lastCompletedWS ? lastYearWS : lastCompletedWS;
+    // Former renters stop owing after their end date (or, if none is set, their last paid week)
+    const lastPaidWS = pmts.reduce((max, p) => p.weekStart > max ? p.weekStart : max, '');
+    const finalWS = r.endDate ? getWeekStart(r.endDate) : (r.status === 'active' ? null : lastPaidWS);
+    if (finalWS !== null && finalWS < rangeEnd) rangeEnd = finalWS;
     let expectedWeeks = 0;
     let cursor = getWeekStart(rangeStart);
     while (cursor <= rangeEnd) {
@@ -7087,7 +7100,7 @@ async function runBoothRentReport() {
 
     return {
       id: r.id, name: r.name, booth: r.booth, rate: getCurrentRate(r),
-      status: r.status, startDate: r.startDate,
+      status: isCurrentRenter(r) ? 'active' : 'inactive', startDate: r.startDate, endDate: r.endDate,
       totalPaid, onTime, late, total, onTimePct, months, vacations: vacationCount,
       avgDaysToPay, maxStreak, currentStreak,
       expectedWeeks, expectedAmt, outstanding, overpaid,
@@ -7131,7 +7144,7 @@ async function runBoothRentReport() {
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <div>
             <div class="report-section-title" style="margin-bottom:2px;">${r.name}${r.booth ? ` <span style="font-weight:400;color:var(--text-muted);font-size:12px;">Booth ${r.booth}</span>` : ''}</div>
-            <div style="font-size:12px;color:var(--text-muted);">${fmt(r.rate)}/week · ${r.status === 'active' ? '🟢 Active' : '⚪ Inactive'}${r.startDate ? ` · Since ${formatDateDisplay(r.startDate)}` : ''}</div>
+            <div style="font-size:12px;color:var(--text-muted);">${fmt(r.rate)}/week · ${r.status === 'active' ? '🟢 Active' : '⚪ Former'}${r.startDate ? ` · Since ${formatDateDisplay(r.startDate)}` : ''}${r.endDate ? ` · Ended ${formatDateDisplay(r.endDate)}` : ''}</div>
           </div>
           <div style="text-align:right;">
             <div style="font-size:20px;font-weight:700;color:var(--success);">${fmt(r.totalPaid)}</div>
@@ -7875,6 +7888,19 @@ function getWeekDue(weekStart) { return addDays(weekStart, 5); } // Saturday
 function nextWeekStart(ws) { return addDays(ws, 7); }
 function prevWeekStart(ws) { return addDays(ws, -7); }
 
+// Rental period helpers
+// endDate is a renter's last day. They owe rent through the week containing it.
+function isCurrentRenter(r) {
+  return r.status === 'active' && (!r.endDate || r.endDate >= todayStr());
+}
+
+// Did this renter owe rent for the week starting ws?
+function rentedInWeek(r, ws) {
+  if (r.startDate && ws < getWeekStart(r.startDate)) return false;
+  if (r.endDate) return ws <= getWeekStart(r.endDate);
+  return r.status === 'active'; // deactivated without an end date: period unknown
+}
+
 // Rate history helpers
 // rateHistory is an array of { rate, effectiveDate } sorted by effectiveDate asc
 // Falls back to r.weeklyRate if no rateHistory exists (backward compat)
@@ -7955,11 +7981,15 @@ async function renderRentersView() {
 
   const ws       = state.rentersWeekStart;
   const weekDue  = getWeekDue(ws);
-  const renters  = await db.renters.where('status').equals('active').toArray();
+  const everyone = await db.renters.toArray();
   const payments = await db.rentPayments.where('weekStart').equals(ws).toArray();
 
   const payMap = {};
   payments.forEach(p => { payMap[p.renterId] = p; });
+
+  // Whoever was renting that week, plus anyone who paid for it
+  const renters = everyone.filter(r => rentedInWeek(r, ws) || payMap[r.id]);
+  const former  = everyone.filter(r => !isCurrentRenter(r));
 
   // Renters on a rent-free vacation week owe nothing, so they're excluded from Expected.
   const expectedTotal  = renters.reduce((s, r) => {
@@ -8037,6 +8067,17 @@ async function renderRentersView() {
         }).join('')
       }
     </div>
+    ${former.length > 0 ? `
+    <div style="padding:12px 0 0;">
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);margin:0 16px 8px;">Former renters</div>
+      ${former.map(r => `
+      <div class="renter-row" onclick="openRenterDetail('${r.id}')">
+        <div class="renter-info">
+          <div class="renter-name">${escapeHTML(r.name)}</div>
+          <div class="renter-meta">${r.endDate ? `Ended ${formatDateDisplay(r.endDate)}` : '<span class="status-unpaid">No end date. Tap to set one</span>'}</div>
+        </div>
+      </div>`).join('')}
+    </div>` : ''}
     <div style="height:20px;"></div>
   `;
 }
@@ -8175,6 +8216,8 @@ async function openCatchUpModal(renterId, totalAmount, datePaid, method, notes) 
     const weekStart = addDays(ws, -(i * 7));
     // Don't go before renter's start date
     if (r.startDate && weekStart < getWeekStart(r.startDate)) break;
+    // Don't fill weeks after the renter left
+    if (r.endDate && weekStart > getWeekStart(r.endDate)) continue;
     const rate = getRateForWeek(r, weekStart);
     const existingPmt = allPmts.find(p => p.weekStart === weekStart);
     // Skip rent-free vacation weeks — they're excused and owe nothing
@@ -8479,7 +8522,11 @@ function openRenterDetail(renterId, histYear) {
     const yearEnd     = new Date(`${selectedYear}-12-31T23:59:59`);
     const renterStart = new Date((r.startDate || `${selectedYear}-01-01`) + 'T12:00:00');
     const rangeStart  = renterStart > yearStart ? renterStart : yearStart;
-    const rangeEnd    = today < yearEnd ? today : yearEnd;
+    let rangeEnd      = today < yearEnd ? today : yearEnd;
+    const current     = isCurrentRenter(r);
+    const lastPaidWS  = payments.reduce((max, p) => !p.vacation && p.weekStart > max ? p.weekStart : max, '');
+    const finalDay    = r.endDate || (r.status === 'active' ? null : lastPaidWS || r.startDate);
+    if (finalDay && new Date(finalDay + 'T23:59:59') < rangeEnd) rangeEnd = new Date(finalDay + 'T23:59:59');
 
     const weeks = [];
     let d = new Date(rangeStart);
@@ -8577,12 +8624,13 @@ function openRenterDetail(renterId, histYear) {
         ${r.booth ? `<span>Booth ${escapeHTML(r.booth)}</span>` : ''}
         <span>${fmt(curRate)}/week</span>
         <span>Since ${r.startDate ? formatDateDisplay(r.startDate) : '—'}</span>
+        ${r.endDate ? `<span>${current ? 'Ends' : 'Ended'} ${formatDateDisplay(r.endDate)}</span>` : ''}
       </div>
 
       <div style="display:flex;gap:8px;margin-bottom:14px;">
         <button class="btn-secondary" style="flex:1;" onclick="openLogPaymentModal('${r.id}');closeModal()">+ Log Payment</button>
         <button class="btn-secondary" style="flex:1;" onclick="openEditRenterModal('${r.id}')">Edit Profile</button>
-        <button class="btn-danger-sm" onclick="deactivateRenter('${r.id}')">Deactivate</button>
+        <button class="btn-danger-sm" onclick="openEndRentalModal('${r.id}')">${r.endDate || !current ? 'End Date' : 'End Rental'}</button>
       </div>
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">${yearTabs.join('')}</div>
@@ -8711,6 +8759,9 @@ function openEditRenterModal(renterId) {
       <label class="form-label">Start Date</label>
       <input type="date" class="form-input" id="er-start" value="${r.startDate || ''}">
 
+      <label class="form-label">End Date (leave blank if still renting)</label>
+      <input type="date" class="form-input" id="er-end" value="${r.endDate || ''}">
+
       <label class="form-label">Notes</label>
       <input type="text" class="form-input" id="er-notes" value="${r.notes || ''}">
 
@@ -8760,28 +8811,65 @@ async function saveEditRenter(renterId) {
   const name  = document.getElementById('er-name').value.trim();
   const booth = document.getElementById('er-booth').value.trim();
   const startDate = document.getElementById('er-start').value || null;
+  const endDate = document.getElementById('er-end').value || null;
   const notes = document.getElementById('er-notes').value.trim();
 
   if (!name) { showToast('Name is required'); return; }
+  if (endDate && startDate && endDate < startDate) { showToast('End date is before the start date'); return; }
 
   // Rate history is managed by addRateEntry/removeRateEntry — just read current state
   const r = await db.renters.get(renterId);
   ensureRateHistory(r);
   const weeklyRate = getCurrentRate(r);
 
-  await db.renters.update(renterId, { name, booth: booth || null, weeklyRate, startDate, notes });
+  const changes = { name, booth: booth || null, weeklyRate, startDate, endDate, notes };
+  // Only touch status when the end date changed, so an old deactivation isn't undone by accident
+  if (endDate !== (r.endDate || null)) changes.status = statusForEndDate(endDate);
+  await db.renters.update(renterId, changes);
   closeModal();
   showToast('Renter updated ✓');
   renderRentersView();
 }
 
-async function deactivateRenter(renterId) {
+function statusForEndDate(endDate) {
+  return endDate && endDate < todayStr() ? 'inactive' : 'active';
+}
+
+async function openEndRentalModal(renterId) {
   const r = await db.renters.get(renterId);
   if (!r) return;
-  if (!confirm(`Deactivate ${r.name}? They will be hidden from the weekly view but their payment history is preserved.`)) return;
-  await db.renters.update(renterId, { status: 'inactive' });
+  // Suggest the Saturday of the last week they paid for
+  const pmts = await db.rentPayments.where('renterId').equals(renterId).toArray();
+  const lastWS = pmts.reduce((max, p) => !p.vacation && p.weekStart > max ? p.weekStart : max, '');
+  const suggested = r.endDate || (lastWS ? getWeekDue(lastWS) : todayStr());
+  openModal(`
+    <h2 class="modal-title">End Date for ${escapeHTML(r.name)}</h2>
+    <p style="color:var(--text-muted);font-size:13px;margin-bottom:14px;">Rent is owed through the week that includes this date. Payment history and any unpaid balance are kept.</p>
+    <label class="form-label">Last day</label>
+    <input type="date" class="form-input" id="end-rental-date" value="${suggested}">
+    ${!r.endDate && lastWS ? `<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">Suggested from the last week paid: ${formatWeekRange(lastWS)}</div>` : ''}
+    <button class="btn-submit" style="width:100%;margin-top:8px;" onclick="saveEndRental('${r.id}')">Save End Date</button>
+    ${r.endDate ? `<button class="btn-secondary" style="width:100%;margin-top:10px;" onclick="clearEndRental('${r.id}')">Still renting: remove end date</button>` : ''}
+  `);
+}
+
+async function saveEndRental(renterId) {
+  const endDate = document.getElementById('end-rental-date').value;
+  if (!endDate) { showToast('Pick a date'); return; }
+  const r = await db.renters.get(renterId);
+  if (!r) return;
+  if (r.startDate && endDate < r.startDate) { showToast('End date is before the start date'); return; }
+  await db.renters.update(renterId, { endDate, status: statusForEndDate(endDate) });
   closeModal();
-  showToast(`${r.name} deactivated`);
+  showToast('End date saved ✓');
+  renderRentersView();
+}
+
+async function clearEndRental(renterId) {
+  if (!confirm('Remove the end date? They will owe rent for every week since then.')) return;
+  await db.renters.update(renterId, { endDate: null, status: 'active' });
+  closeModal();
+  showToast('End date removed');
   renderRentersView();
 }
 
@@ -9748,7 +9836,8 @@ async function gatherBusinessSnapshot() {
   });
 
   // Booth renters with payment history
-  const activeRenters = allRenters.filter(r => r.status === 'active');
+  const activeRenters = allRenters.filter(isCurrentRenter);
+  const formerRenters = allRenters.filter(r => !isCurrentRenter(r) && r.endDate);
   const totalWeeklyRent = activeRenters.reduce((s, r) => s + getCurrentRate(r), 0);
   const renterInfo = activeRenters.map(r => {
     const currentRate = getCurrentRate(r);
@@ -9765,6 +9854,7 @@ async function gatherBusinessSnapshot() {
     const recentWeeks = [];
     for (let i = 0; i < 8; i++) {
       const ws = addDays(getWeekStart(todayStr()), -(i * 7));
+      if (!rentedInWeek(r, ws)) continue; // before they started
       const pmt = pmts.find(p => p.weekStart === ws);
       if (pmt && pmt.vacation) {
         // Rent-free vacation week — excused, doesn't count against on-time
@@ -9805,6 +9895,7 @@ ${topExpenses.join('\n')}
 
 BOOTH RENTERS (${activeRenters.length} active, total weekly rent: $${totalWeeklyRent}):
 ${renterInfo.join('\n') || 'None'}
+${formerRenters.map(r => `- ${alias(r.name)}: former renter, ended ${r.endDate}`).join('\n')}
 
 CLIENT BOOK (top ${clientList.length} by spend) (Client and renter names are shown as initials for privacy.):
 ${clientList.join('\n') || 'No client names tracked yet'}
