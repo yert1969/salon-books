@@ -106,9 +106,11 @@ function makeTable(colName) {
     // ---- Delete all docs (used by restore) ----
     async clear() {
       const snap = await col().get();
-      const batch = firestore.batch();
-      snap.docs.forEach(d => batch.delete(d.ref));
-      await batch.commit();
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = firestore.batch();
+        snap.docs.slice(i, i + 400).forEach(d => batch.delete(d.ref));
+        await batch.commit();
+      }
     },
 
     // ---- Bulk insert (used by restore) ----
@@ -117,7 +119,10 @@ function makeTable(colName) {
       for (let i = 0; i < records.length; i += CHUNK) {
         const batch = firestore.batch();
         records.slice(i, i + CHUNK).forEach(r => {
-          batch.set(col().doc(), r); // auto-ID
+          // Keep the original ID when there is one, so links between records
+          // (rent payments -> renters) survive a restore
+          const { id, ...data } = r;
+          batch.set(id ? col().doc(String(id)) : col().doc(), data);
         });
         await batch.commit();
       }
@@ -7585,9 +7590,10 @@ async function renderSettingsView() {
         <button class="btn-secondary" style="width:100%;" onclick="triggerRestoreFilePicker()">
           ⬆ Restore from Backup File
         </button>
-        <button class="btn-secondary" style="width:100%;margin-top:8px;background:var(--plum);color:white;" onclick="triggerImportHistoryPicker()">
-          📥 Import Historical Transactions
+        <button class="btn-secondary" style="width:100%;margin-top:8px;background:var(--plum);color:white;" onclick="triggerCatchUpPicker()">
+          📥 Import Catch-Up File
         </button>
+        <div id="catchup-history"></div>
         <div style="background:#fff3cd;border:1px solid #ffc107;padding:10px;border-radius:6px;margin-top:12px;font-size:11px;color:#856404;line-height:1.4;">
           <strong>⚠️ Important:</strong><br>
           • Restore replaces ALL current data<br>
@@ -7636,15 +7642,16 @@ async function renderSettingsView() {
     <div style="height: 24px;"></div>
   `;
 
-  if (!document.getElementById('import-history-input')) {
+  if (!document.getElementById('catchup-file-input')) {
     const impInp = document.createElement('input');
     impInp.type = 'file';
-    impInp.id   = 'import-history-input';
-    impInp.accept = '.csv';
+    impInp.id   = 'catchup-file-input';
+    impInp.accept = '.json,application/json';
     impInp.style.display = 'none';
-    impInp.addEventListener('change', e => importHistoryCSV(e.target.files[0]));
+    impInp.addEventListener('change', e => previewCatchUp(e.target.files[0]));
     document.body.appendChild(impInp);
   }
+  renderCatchUpHistory();
 
   if (!document.getElementById('restore-file-input')) {
     const inp = document.createElement('input');
@@ -8912,335 +8919,287 @@ async function exportBackup() {
   }
 }
 
-function triggerImportHistoryPicker() {
-  document.getElementById('import-history-input').value = '';
-  document.getElementById('import-history-input').click();
+// ─────────────────────────────────────────────────────────────────
+// CATCH-UP IMPORT
+//
+// Loads a prepared file (income, expenses, booth rent) in one batch.
+//   • Preview first: nothing is saved until Annette confirms.
+//   • Every record has its own importId and is stored under an ID built
+//     from it, so loading a file twice cannot create duplicates.
+//   • Records are tagged with importBatch. What was changed or removed is
+//     saved in settings before anything is written, so Undo works later,
+//     on any device.
+// ─────────────────────────────────────────────────────────────────
+let _catchUpPlan = null;
+
+function triggerCatchUpPicker() {
+  const inp = document.getElementById('catchup-file-input');
+  inp.value = '';
+  inp.click();
 }
 
-// ─────────────────────────────────────────────────────────────────
-// ROLLBACK HELPER — saves a full snapshot before any import
-// Returns a snapshot object; pass to rollbackImport() to undo
-// ─────────────────────────────────────────────────────────────────
-// IMPORT SAFETY NET
-//
-// Three-layer protection:
-//   1. snapshotBeforeImport()     — captures full pre-import state
-//   2. rollbackImport(manifest)   — deletes every added record and
-//                                   restores any dailySummary rows
-//                                   that were bumped (not just new)
-//   3. window._lastImportRollback — plain serialisable object that
-//                                   survives spread/JSON so the
-//                                   manual Undo button always works
-//
-// Firestore IDs live inside the manifest object (not as custom
-// array properties) so they are never silently lost.
-// ─────────────────────────────────────────────────────────────────
-// IMPORT SAFETY NET
-//
-// db is a pure Firestore wrapper — no IndexedDB/Dexie.
-// Every add() returns a Firestore string doc ID.
-// Rollback deletes those specific doc IDs from Firestore.
-//
-// manifest (built during import, stored on window for manual undo):
-// {
-//   addedTxIds:       string[]  — Firestore transaction doc IDs added
-//   addedSumIds:      string[]  — Firestore dailySummary doc IDs added
-//   bumpedSumEntries: { id: string, previousClientsSeen: number }[]
-// }
-// ─────────────────────────────────────────────────────────────────
-
-async function rollbackImport(manifest) {
-  const errors = [];
-
-  // Delete added transactions one at a time (db.delete is reliable)
-  for (const id of manifest.addedTxIds) {
-    try { await db.transactions.delete(id); }
-    catch(e) { errors.push('tx delete ' + id + ': ' + e.message); }
-  }
-
-  // Delete added dailySummary rows
-  for (const id of manifest.addedSumIds) {
-    try { await db.dailySummary.delete(id); }
-    catch(e) { errors.push('sum delete ' + id + ': ' + e.message); }
-  }
-
-  // Restore dailySummary rows whose clientsSeen count we bumped
-  for (const entry of manifest.bumpedSumEntries) {
-    try { await db.dailySummary.update(entry.id, { clientsSeen: entry.previousClientsSeen }); }
-    catch(e) { errors.push('sum restore ' + entry.id + ': ' + e.message); }
-  }
-
-  if (errors.length > 0) {
-    console.error('Rollback errors:', errors);
-    throw new Error(errors.join('; '));
-  }
+function catchUpDocId(importId) {
+  return 'imp_' + String(importId).replace(/[^A-Za-z0-9_-]/g, '_');
 }
 
-// ─────────────────────────────────────────────────────────────────
-// MAIN IMPORT FUNCTION
-// ─────────────────────────────────────────────────────────────────
-async function importHistoryCSV(file) {
+// Compare the file with what's in the app and work out exactly what to do.
+async function planCatchUp(data) {
+  if (data?.format !== 'mane-frame-catchup' || !Array.isArray(data.transactions)) {
+    throw new Error('This is not a Mane Frame catch-up file');
+  }
+  const [txns, rent, renters, sums] = await Promise.all([
+    db.transactions.toArray(), db.rentPayments.toArray(),
+    db.renters.toArray(), db.dailySummary.toArray(),
+  ]);
+  const cents = n => Math.round((n || 0) * 100);
+  const total = t => t.type === 'INCOME' ? cents(t.serviceAmount) + cents(t.tipAmount) : cents(t.amount);
+  const notes = [];
+  const txIds = new Set(txns.map(t => t.id));
+
+  // Anything typed into the app after the file was prepared wins over the file
+  const known = new Set(data.knownIds || []);
+  const typedSince = txns.filter(t => !known.has(t.id) && !t.importId);
+  let alreadyLoaded = 0, typedByHand = 0;
+  const transactions = data.transactions.filter(t => {
+    if (txIds.has(catchUpDocId(t.importId))) { alreadyLoaded++; return false; }
+    const i = typedSince.findIndex(e => e.type === t.type && e.date === t.date && total(e) === total(t));
+    if (i >= 0) { typedSince.splice(i, 1); typedByHand++; return false; }
+    return true;
+  });
+
+  // Fill in $0 entries only if they are still $0
+  const byId = new Map(txns.map(t => [t.id, t]));
+  const updates = (data.updates || []).filter(u => {
+    const t = byId.get(u.id);
+    return t && t.type === 'INCOME' && !cents(t.serviceAmount) && !cents(t.tipAmount);
+  });
+
+  // Remove a duplicate only if it is unchanged and its twin is still there
+  const gone = new Set();
+  const removals = (data.removals || []).filter(r => {
+    const t = byId.get(r.id);
+    if (!t || t.date !== r.date || cents(t.serviceAmount) !== cents(r.serviceAmount) || cents(t.tipAmount) !== cents(r.tipAmount)) return false;
+    const twin = txns.some(o => o.id !== t.id && !gone.has(o.id) && o.type === t.type && o.date === t.date
+      && o.category === t.category && o.paymentMethod === t.paymentMethod
+      && cents(o.serviceAmount) === cents(t.serviceAmount) && cents(o.tipAmount) === cents(t.tipAmount));
+    if (twin) gone.add(t.id);
+    return twin;
+  });
+
+  // Booth rent: one record per renter per week, never on top of an existing one
+  const renterIds = new Set(renters.map(r => r.id));
+  const rentIds = new Set(rent.map(p => p.id));
+  const weekTaken = new Set(rent.map(p => p.renterId + '|' + p.weekStart));
+  let rentTaken = 0;
+  const rentPayments = (data.rentPayments || []).filter(p => {
+    if (!renterIds.has(p.renterId)) { throw new Error(`Renter not found in the app: ${p.renterName}`); }
+    if (rentIds.has(catchUpDocId(p.importId))) { alreadyLoaded++; return false; }
+    if (weekTaken.has(p.renterId + '|' + p.weekStart)) { rentTaken++; return false; }
+    return true;
+  });
+
+  const daysWithCounts = new Set(sums.map(d => d.date));
+  const dailySummary = (data.dailySummary || []).filter(d => !daysWithCounts.has(d.date));
+
+  const newCategories = { INCOME: [], EXPENSE: [] };
+  for (const type of ['INCOME', 'EXPENSE']) {
+    const have = new Set(state.categories[type] || []);
+    newCategories[type] = ((data.newCategories || {})[type] || []).filter(c => !have.has(c));
+  }
+
+  if (alreadyLoaded) notes.push(`${alreadyLoaded} already loaded from an earlier import`);
+  if (typedByHand)   notes.push(`${typedByHand} already entered by hand since the file was made`);
+  if (rentTaken)     notes.push(`${rentTaken} rent weeks already have a payment. Check these by hand`);
+  const upSkipped = (data.updates || []).length - updates.length;
+  if (upSkipped)     notes.push(`${upSkipped} $0 entries were already filled in or are gone`);
+  const rmSkipped = (data.removals || []).length - removals.length;
+  if (rmSkipped)     notes.push(`${rmSkipped} duplicates were already removed or changed`);
+
+  return {
+    label: data.label || 'Catch-up', transactions, updates, removals, rentPayments, dailySummary,
+    newCategories, notes, originals: byId,
+    count: transactions.length + updates.length + removals.length + rentPayments.length,
+  };
+}
+
+function catchUpTotals(plan) {
+  const m = {};
+  const row = k => (m[k] = m[k] || { annette: 0, employee: 0, rent: 0, expense: 0 });
+  plan.transactions.forEach(t => {
+    const r = row(t.date.slice(0, 7));
+    if (t.type === 'EXPENSE') r.expense += t.amount || 0;
+    else r[t.category === 'Vagaro Income' ? 'employee' : 'annette'] += (t.serviceAmount || 0) + (t.tipAmount || 0);
+  });
+  plan.updates.forEach(u => { row(u.date.slice(0, 7)).annette += (u.changes.serviceAmount || 0) + (u.changes.tipAmount || 0); });
+  plan.removals.forEach(d => { row(d.date.slice(0, 7)).annette -= (d.serviceAmount || 0) + (d.tipAmount || 0); });
+  plan.rentPayments.forEach(p => { row(p.datePaid.slice(0, 7)).rent += p.amount || 0; });
+  return m;
+}
+
+async function previewCatchUp(file) {
   if (!file) return;
-
-  const confirmed = confirm(
-    '📥 Import Historical Transactions\n\n' +
-    'This will ADD records to the existing database.\n\n' +
-    '• Duplicate detection is ON — existing records are skipped\n' +
-    '• Auto-rollback fires if anything fails mid-import\n' +
-    '• Manual Undo button stays live on the success screen\n\n' +
-    'Continue?'
-  );
-  if (!confirmed) return;
-
+  try {
+    if (!navigator.onLine) throw new Error('Connect to the internet first');
+    _catchUpPlan = await planCatchUp(JSON.parse(await file.text()));
+  } catch (err) {
+    console.error('Catch-up file error:', err);
+    showToast(err instanceof SyntaxError ? 'That file could not be read' : err.message);
+    return;
+  }
+  const p = _catchUpPlan;
+  if (p.count === 0) {
+    openModal(`<h2 class="modal-title">Nothing to import</h2>
+      <p style="font-size:14px;line-height:1.5;">Everything in this file is already in the app.</p>
+      <button class="btn-submit" onclick="closeModal()">Close</button>`);
+    return;
+  }
+  const months = catchUpTotals(p);
+  const whole = n => (n < 0 ? '−' : '') + '$' + Math.round(Math.abs(n)).toLocaleString('en-US');
+  const cell = n => `<td style="text-align:right;padding:5px 2px;">${Math.abs(n) < 0.5 ? '–' : whole(n)}</td>`;
+  const keys = Object.keys(months).sort();
+  const sum = k => keys.reduce((s, m) => s + months[m][k], 0);
+  const est = p.transactions.filter(t => (t.notes || '').startsWith('[Estimated]')).length
+            + p.updates.filter(u => (u.changes.notes || '').startsWith('[Estimated]')).length;
   openModal(`
-    <h2 class="modal-title">📥 Importing Transactions</h2>
-    <div style="text-align:center; padding:24px 16px;">
-      <div style="font-size:40px; margin-bottom:12px;">⏳</div>
-      <div style="font-size:15px; font-weight:600; margin-bottom:4px;" id="import-progress-text">Reading file...</div>
-      <div style="font-size:12px; color:var(--text-muted); margin-bottom:16px;" id="import-progress-sub">Please wait</div>
-      <div style="width:100%; background:var(--border); border-radius:4px; height:10px; overflow:hidden;">
-        <div id="import-progress-bar" style="width:0%; height:100%; background:var(--plum); transition:width 0.4s;"></div>
-      </div>
+    <h2 class="modal-title">${escapeHTML(p.label)}</h2>
+    <p style="font-size:13px;color:var(--text-muted);margin-bottom:10px;">Nothing has been saved yet. This is what will be added.</p>
+    <table id="catchup-table" style="width:100%;font-size:12px;border-collapse:collapse;font-variant-numeric:tabular-nums;">
+      <tr style="color:var(--text-muted);"><th style="text-align:left;">Month</th><th style="text-align:right;">Annette</th><th style="text-align:right;">Employee</th><th style="text-align:right;">Rent</th><th style="text-align:right;">Expenses</th></tr>
+      ${keys.map(k => `<tr style="border-top:1px solid var(--border-light);"><td>${monthName(parseInt(k.slice(5), 10)).slice(0, 3)} ${k.slice(0, 4)}</td>${cell(months[k].annette)}${cell(months[k].employee)}${cell(months[k].rent)}${cell(months[k].expense)}</tr>`).join('')}
+      <tr style="border-top:2px solid var(--plum);font-weight:700;"><td>Total</td>${cell(sum('annette'))}${cell(sum('employee'))}${cell(sum('rent'))}${cell(sum('expense'))}</tr>
+    </table>
+    <div style="font-size:13px;line-height:1.6;margin:14px 0;">
+      <div>${p.transactions.length} income and expense entries added${est ? ` (${est} cash visits are estimates)` : ''}</div>
+      <div>${p.rentPayments.length} booth rent payments added</div>
+      ${p.updates.length ? `<div>${p.updates.length} existing $0 entries filled in</div>` : ''}
+      ${p.removals.length ? `<div>${p.removals.length} duplicate entries removed</div>` : ''}
     </div>
+    ${p.notes.length ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:12px;"><strong>Skipped:</strong><br>${p.notes.map(escapeHTML).join('<br>')}</div>` : ''}
+    <label style="display:flex;gap:10px;align-items:center;font-size:13px;margin-bottom:12px;">
+      <input type="checkbox" id="catchup-backed-up" style="width:20px;height:20px;" onchange="document.getElementById('catchup-go').disabled=!this.checked;document.getElementById('catchup-go').style.opacity=this.checked?1:0.4">
+      I exported a backup today
+    </label>
+    <button class="btn-submit" id="catchup-go" disabled style="width:100%;opacity:0.4;" onclick="runCatchUp()">Import ${p.count.toLocaleString('en-US')} changes</button>
+    <button class="btn-secondary" style="width:100%;margin-top:10px;" onclick="closeModal()">Cancel</button>
   `);
+}
 
-  const setProgress = (pct, msg, sub='') => {
-    const bar   = document.getElementById('import-progress-bar');
-    const text  = document.getElementById('import-progress-text');
-    const subEl = document.getElementById('import-progress-sub');
-    if (bar)   bar.style.width   = pct + '%';
-    if (text)  text.textContent  = msg;
-    if (subEl) subEl.textContent = sub;
-  };
-
-  // Every write goes through manifest — rollback uses these IDs surgically
-  const manifest = {
-    addedTxIds:       [],   // Firestore doc IDs of transactions added
-    addedSumIds:      [],   // Firestore doc IDs of dailySummary rows added
-    bumpedSumEntries: [],   // { id, previousClientsSeen } rows we updated
-  };
-
-  try {
-    // ── Step 1: Parse CSV ──
-    setProgress(8, 'Reading CSV...', file.name);
-    const text    = await file.text();
-    const lines   = text.trim().split('\n');
-    const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
-
-    const parseCSVLine = (line) => {
-      const cols = [];
-      let cur = '', inQ = false;
-      for (const ch of line) {
-        if (ch === '"') { inQ = !inQ; }
-        else if (ch === ',' && !inQ) { cols.push(cur.trim()); cur = ''; }
-        else { cur += ch; }
-      }
-      cols.push(cur.trim());
-      return cols;
-    };
-
-    const csvRows = [];
-    for (let i = 1; i < lines.length; i++) {
-      const cols = parseCSVLine(lines[i]);
-      if (cols.length < 3) continue;
-      const row = {};
-      headers.forEach((h, idx) => { row[h] = cols[idx] || ''; });
-      csvRows.push(row);
-    }
-    setProgress(18, `Parsed ${csvRows.length} rows`, 'Checking for duplicates...');
-
-    // ── Step 2: Three-key deduplication against existing data ──
-    // Key A: date + cents + paymentMethod  — same tx, different name
-    // Key B: date + cents + clientName     — same tx, different method
-    // Key C: date + paymentMethod + name   — same tx, slightly different amount
-    const existing = await db.transactions.toArray();
-    const normName = s => (s || '').toLowerCase().replace(/[^a-z]/g, '');
-
-    const seenA = new Set(existing.map(t =>
-      `${t.date}_${Math.round((t.serviceAmount||0)*100)}_${(t.paymentMethod||'').toLowerCase()}`
-    ));
-    const seenB = new Set(existing.map(t =>
-      `${t.date}_${Math.round((t.serviceAmount||0)*100)}_${normName(t.notes)}`
-    ));
-    const seenC = new Set(existing.map(t =>
-      `${t.date}_${(t.paymentMethod||'').toLowerCase()}_${normName(t.notes)}`
-    ));
-
-    let skipped = 0, needsAmount = 0;
-    const toAdd = [];
-
-    for (const row of csvRows) {
-      const date          = (row.date          || '').trim();
-      const category      = (row.category      || "Women's haircut").trim();
-      const serviceAmount = parseFloat(row.serviceAmount) || 0;
-      const tipAmount     = parseFloat(row.tipAmount)     || 0;
-      const paymentMethod = (row.paymentMethod || 'Cash').trim();
-      const notes         = (row.notes         || '').trim();
-      const type          = (row.type          || 'INCOME').trim();
-
-      if (!date) continue;
-      if (paymentMethod.toLowerCase() === 'cash' && serviceAmount === 0) needsAmount++;
-
-      const cents = Math.round(serviceAmount * 100);
-      const pm    = paymentMethod.toLowerCase();
-      const nn    = normName(notes);
-      const kA    = `${date}_${cents}_${pm}`;
-      const kB    = `${date}_${cents}_${nn}`;
-      const kC    = `${date}_${pm}_${nn}`;
-
-      if (seenA.has(kA) || seenB.has(kB) || seenC.has(kC)) { skipped++; continue; }
-
-      // Register in all three sets to block intra-CSV duplication too
-      seenA.add(kA); seenB.add(kB); seenC.add(kC);
-      toAdd.push({ date, type, category, serviceAmount, tipAmount,
-                   amount: serviceAmount, paymentMethod, notes });
-    }
-
-    setProgress(28, `${toAdd.length} new records to import`, `${skipped} duplicates skipped`);
-    if (toAdd.length === 0) {
-      closeModal();
-      showToast(`Nothing new to import — ${skipped} duplicates found`);
-      return;
-    }
-
-    // ── Step 3: Write transactions — collect each Firestore ID for rollback ──
-    setProgress(35, 'Writing transactions...', `0 / ${toAdd.length}`);
-    for (let i = 0; i < toAdd.length; i++) {
-      const newId = await db.transactions.add(toAdd[i]);
-      manifest.addedTxIds.push(newId);
-      if (i % 10 === 0) {
-        setProgress(
-          35 + Math.round((i / toAdd.length) * 40),
-          'Writing transactions...',
-          `${i} / ${toAdd.length}`
-        );
-      }
-    }
-    setProgress(76, `${toAdd.length} transactions written`, 'Updating daily client counts...');
-
-    // ── Step 4: Upsert dailySummary client counts ──
-    // Count rows per date across the full CSV (including skipped dupes,
-    // so the number reflects actual clients seen that day)
-    const clientsPerDate = {};
-    for (const row of csvRows) {
-      const d = (row.date || '').trim();
-      if (d) clientsPerDate[d] = (clientsPerDate[d] || 0) + 1;
-    }
-
-    for (const [date, count] of Object.entries(clientsPerDate)) {
-      const existing = await db.dailySummary.where('date').equals(date).first();
-      if (existing) {
-        if (count > (existing.clientsSeen || 0)) {
-          manifest.bumpedSumEntries.push({
-            id: existing.id,
-            previousClientsSeen: existing.clientsSeen || 0,
-          });
-          await db.dailySummary.update(existing.id, { clientsSeen: count });
-        }
-        // if existing count is already >= imported count, leave it alone
-      } else {
-        const newId = await db.dailySummary.add({ date, clientsSeen: count, hoursWorked: 0 });
-        manifest.addedSumIds.push(newId);
-      }
-    }
-
-    setProgress(100, 'Done!', '');
-    await new Promise(r => setTimeout(r, 400));
-    closeModal();
-
-    // Store manifest as plain JSON-safe object for manual undo
-    window._lastImportRollback = {
-      manifest: JSON.parse(JSON.stringify(manifest)),
-      count: toAdd.length,
-    };
-
-    openModal(`
-      <h2 class="modal-title">✅ Import Complete</h2>
-      <div style="padding:12px 0 16px; text-align:center;">
-        <div style="font-size:36px; margin-bottom:10px;">🎉</div>
-        <div style="font-size:22px; font-weight:700; color:var(--plum); margin-bottom:4px;">${toAdd.length}</div>
-        <div style="font-size:14px; color:var(--text-muted); margin-bottom:16px;">transactions imported</div>
-        <div style="display:flex; gap:10px; justify-content:center; font-size:13px; margin-bottom:20px; flex-wrap:wrap;">
-          <div style="background:var(--bg-secondary); border-radius:8px; padding:10px 14px; text-align:center;">
-            <div style="font-weight:700;">${skipped}</div>
-            <div style="color:var(--text-muted); font-size:11px;">duplicates skipped</div>
-          </div>
-          <div style="background:var(--bg-secondary); border-radius:8px; padding:10px 14px; text-align:center;">
-            <div style="font-weight:700;">${needsAmount}</div>
-            <div style="color:var(--text-muted); font-size:11px;">cash $0 entries</div>
-          </div>
-          <div style="background:var(--bg-secondary); border-radius:8px; padding:10px 14px; text-align:center;">
-            <div style="font-weight:700;">${Object.keys(clientsPerDate).length}</div>
-            <div style="color:var(--text-muted); font-size:11px;">days updated</div>
-          </div>
-        </div>
-      </div>
-      ${needsAmount > 0 ? `
-      <div style="background:#FFF8E1; border:1px solid #F9A825; border-radius:8px; padding:10px 12px; font-size:12px; color:#5D4037; margin-bottom:12px;">
-        <strong>⚠️ ${needsAmount} cash entries have $0</strong> — find them on the Entries screen
-        (look for "ENTER AMOUNT" in the notes) and tap each one to fill in the actual amount.
-      </div>` : ''}
-      <div style="background:#E8F5E9; border:1px solid #2D7A4C; border-radius:8px; padding:10px 12px; font-size:12px; color:#1B5E20; margin-bottom:16px;">
-        <strong>🛡️ Full rollback available</strong> — tap "Undo Import" below to remove every
-        record just added. This option disappears when you navigate away.
-      </div>
-      <button class="btn-submit" style="width:100%; margin-bottom:10px;"
-        onclick="closeModal(); navigate('entries')">
-        Go to Entries →
-      </button>
-      <button class="btn-secondary" style="width:100%; color:#C13838; border-color:#C13838;"
-        onclick="undoLastImport()">
-        ↩ Undo Import (remove all ${toAdd.length} records)
-      </button>
-    `);
-
-  } catch(err) {
-    console.error('Import error:', err);
-    if (manifest.addedTxIds.length > 0 || manifest.addedSumIds.length > 0 ||
-        manifest.bumpedSumEntries.length > 0) {
-      try {
-        setProgress(0, 'Import failed — rolling back...', 'Removing partial writes');
-        await rollbackImport(manifest);
-        closeModal();
-        showToast('Import failed — all changes rolled back. Nothing was modified.');
-      } catch(rbErr) {
-        console.error('Rollback also encountered errors:', rbErr);
-        closeModal();
-        showToast('Import failed and rollback had issues — restore from your backup file.');
-      }
-    } else {
-      closeModal();
-      showToast('Import failed before any data was written: ' + err.message);
-    }
+// Commit writes in chunks. ops: [collection, docId, 'set'|'update'|'delete', data]
+async function commitCatchUp(ops, onProgress) {
+  for (let i = 0; i < ops.length; i += 400) {
+    const batch = firestore.batch();
+    ops.slice(i, i + 400).forEach(([colName, id, kind, data]) => {
+      const ref = userCol(colName).doc(id);
+      if (kind === 'set') batch.set(ref, data);
+      else if (kind === 'update') batch.update(ref, data);
+      else batch.delete(ref);
+    });
+    await batch.commit();
+    if (onProgress) onProgress(Math.min(ops.length, i + 400), ops.length);
   }
 }
 
-// Called from the success modal "Undo Import" button
-async function undoLastImport() {
-  const data = window._lastImportRollback;
-  if (!data) { showToast('Nothing to undo'); return; }
-
-  const confirmed = confirm(
-    `↩ Undo Import\n\nThis will remove all ${data.count} imported transactions and restore ` +
-    `any daily client counts that were changed.\n\nContinue?`
-  );
-  if (!confirmed) return;
-
-  closeModal();
-  showToast('Rolling back import...');
+async function runCatchUp() {
+  const p = _catchUpPlan;
+  if (!p) return;
+  _catchUpPlan = null; // a second tap must not start a second import
+  const batchId = 'b' + Date.now();
+  const without = ({ id, ...rest }) => rest;
+  // Everything needed to undo, saved before the first change
+  const journal = {
+    key: 'catchup_' + batchId, batchId, label: p.label, date: todayStr(), status: 'running', count: p.count,
+    changed: p.updates.map(u => {
+      const o = p.originals.get(u.id), before = {}, added = [];
+      Object.keys(u.changes).forEach(k => { if (o[k] === undefined) added.push(k); else before[k] = o[k]; });
+      return { id: u.id, before, added, after: u.changes };
+    }),
+    removed: p.removals.map(r => ({ id: r.id, data: without(p.originals.get(r.id)) })),
+    categories: p.newCategories,
+  };
+  const tag = (r, extra = {}) => ({ ...r, ...extra, importBatch: batchId });
+  const ops = [
+    ...p.transactions.map(t => ['transactions', catchUpDocId(t.importId), 'set', tag(t)]),
+    ...p.rentPayments.map(({ renterName, ...r }) => ['rentPayments', catchUpDocId(r.importId), 'set', tag(r)]),
+    ...p.dailySummary.map(d => ['dailySummary', catchUpDocId(d.importId), 'set', tag(d)]),
+    ...p.updates.map(u => ['transactions', u.id, 'update', u.changes]),
+    ...p.removals.map(r => ['transactions', r.id, 'delete']),
+  ];
+  openModal(`<h2 class="modal-title">Importing</h2>
+    <p id="catchup-progress" style="font-size:14px;">Starting…</p>
+    <p style="font-size:12px;color:var(--text-muted);">Keep the app open until this finishes.</p>`);
+  const progress = (n, of) => { const el = document.getElementById('catchup-progress'); if (el) el.textContent = `${n} of ${of} saved`; };
 
   try {
-    await rollbackImport(data.manifest);
-    window._lastImportRollback = null;
-    showToast(`✓ Rolled back — ${data.count} records removed, all counts restored`);
-    if (state.currentView === 'entries') renderEntriesView();
-  } catch(err) {
-    console.error('Undo error:', err);
-    showToast('Undo encountered issues — check console. Some records may need manual cleanup.');
+    await db.settings.put(journal);
+    await commitCatchUp(ops, progress);
+    if (p.newCategories.INCOME.length || p.newCategories.EXPENSE.length) {
+      state.categories.INCOME.push(...p.newCategories.INCOME);
+      state.categories.EXPENSE.push(...p.newCategories.EXPENSE);
+      await saveCategories();
+    }
+    await db.settings.put({ ...journal, status: 'done' });
+  } catch (err) {
+    console.error('Catch-up import failed:', err);
+    let undone = false;
+    try { await reverseCatchUp(journal); undone = true; } catch (e) { console.error('Automatic undo failed:', e); }
+    openModal(`<h2 class="modal-title">Import stopped</h2>
+      <p style="font-size:14px;line-height:1.5;">${undone ? 'Something went wrong, so everything was put back the way it was.' : 'Something went wrong and the undo did not finish. Go to Settings and tap Undo next to this import.'}</p>
+      <p style="font-size:12px;color:var(--text-muted);">${escapeHTML(err.message || String(err))}</p>
+      <button class="btn-submit" onclick="closeModal();navigate('settings')">Close</button>`);
+    return;
   }
+  openModal(`<h2 class="modal-title">Import complete</h2>
+    <p style="font-size:14px;line-height:1.5;">${p.count.toLocaleString('en-US')} changes saved. Check the monthly totals in Reports. To take it all back out, go to Settings and tap Undo.</p>
+    <button class="btn-submit" onclick="closeModal();navigate('settings')">Done</button>`);
 }
 
+// Put everything back. Safe to run again if it was interrupted.
+async function reverseCatchUp(journal) {
+  const ops = [];
+  for (const table of ['transactions', 'rentPayments', 'dailySummary']) {
+    const rows = await db[table].where('importBatch').equals(journal.batchId).toArray();
+    rows.forEach(r => ops.push([table, r.id, 'delete']));
+  }
+  const now = new Map((await db.transactions.toArray()).map(t => [t.id, t]));
+  journal.changed.forEach(c => {
+    const t = now.get(c.id);
+    // Leave it alone if someone deleted it or corrected the amount since
+    if (!t || t.serviceAmount !== c.after.serviceAmount || t.tipAmount !== c.after.tipAmount) return;
+    const back = { ...c.before };
+    c.added.forEach(k => { back[k] = firebase.firestore.FieldValue.delete(); });
+    ops.push(['transactions', c.id, 'update', back]);
+  });
+  journal.removed.forEach(r => { if (!now.has(r.id)) ops.push(['transactions', r.id, 'set', r.data]); });
+  await commitCatchUp(ops);
+  await db.settings.delete(journal.key);
+}
 
+async function undoCatchUp(key) {
+  const journal = await db.settings.get(key);
+  if (!journal) { showToast('Nothing to undo'); return; }
+  if (!confirm(`Undo "${journal.label}"?\n\nThis takes out everything that import added and puts back what it changed. Edits made to imported entries since then will be lost.`)) return;
+  try {
+    if (!navigator.onLine) throw new Error('Connect to the internet first');
+    showToast('Undoing import…');
+    await reverseCatchUp(journal);
+    showToast('Import undone ✓');
+  } catch (err) {
+    console.error('Undo failed:', err);
+    showToast('Undo did not finish. Tap Undo again');
+  }
+  renderSettingsView();
+}
+
+async function renderCatchUpHistory() {
+  const el = document.getElementById('catchup-history');
+  if (!el) return;
+  const list = (await db.settings.toArray()).filter(s => String(s.key).startsWith('catchup_'));
+  el.innerHTML = list.map(j => `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:10px;font-size:12px;">
+      <span>${escapeHTML(j.label)}, ${formatDateDisplay(j.date)}${j.status === 'done' ? ` · ${j.count} changes` : ' · <strong style="color:var(--danger);">did not finish</strong>'}</span>
+      <button class="btn-danger-sm" onclick="undoCatchUp('${escapeHTML(j.key)}')">Undo</button>
+    </div>`).join('');
+}
 
 async function importBackup(file) {
   if (!file) return;
@@ -9303,8 +9262,7 @@ async function importBackup(file) {
 
     updateProgress(20, 'Preparing data...');
 
-    // Strip IDs (Firestore uses string IDs)
-    const strip = arr => arr.map(({ id, ...rest }) => rest);
+    const strip = arr => arr; // keep IDs: rent payments point to renters by ID
     
     const transactionsToRestore = strip(data.transactions);
     const dailySummaryToRestore = data.dailySummary ? strip(data.dailySummary) : [];
@@ -9438,19 +9396,19 @@ async function importBackup(file) {
         // Restore from backup
         if (currentDataBackup) {
           if (currentDataBackup.transactions.length > 0) {
-            await db.transactions.bulkAdd(currentDataBackup.transactions.map(({ id, ...rest }) => rest));
+            await db.transactions.bulkAdd(currentDataBackup.transactions);
           }
           if (currentDataBackup.dailySummary.length > 0) {
-            await db.dailySummary.bulkAdd(currentDataBackup.dailySummary.map(({ id, ...rest }) => rest));
+            await db.dailySummary.bulkAdd(currentDataBackup.dailySummary);
           }
           if (currentDataBackup.monthlyExpenses.length > 0) {
-            await db.monthlyExpenses.bulkAdd(currentDataBackup.monthlyExpenses.map(({ id, ...rest }) => rest));
+            await db.monthlyExpenses.bulkAdd(currentDataBackup.monthlyExpenses);
           }
           if (currentDataBackup.renters.length > 0) {
-            await db.renters.bulkAdd(currentDataBackup.renters.map(({ id, ...rest }) => rest));
+            await db.renters.bulkAdd(currentDataBackup.renters);
           }
           if (currentDataBackup.rentPayments.length > 0) {
-            await db.rentPayments.bulkAdd(currentDataBackup.rentPayments.map(({ id, ...rest }) => rest));
+            await db.rentPayments.bulkAdd(currentDataBackup.rentPayments);
           }
           if (currentDataBackup.settings.length > 0) {
             await db.settings.bulkAdd(currentDataBackup.settings);
