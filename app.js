@@ -461,8 +461,8 @@ function formatDateShort(dateStr) {
 }
 
 function fmt(amount) {
-  if (amount === null || amount === undefined || isNaN(amount)) return '$0.00';
-  return '$' + parseFloat(amount).toFixed(2);
+  const n = Math.round((parseFloat(amount) || 0) * 100) / 100;
+  return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // Security: Escape HTML to prevent XSS attacks from user-generated content
@@ -1006,11 +1006,14 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
   
   const incomeFor = (txns) => txns.filter(t => t.type === 'INCOME').reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
   
+  // Pace and best-day checks use her own services and tips: employee sales arrive as one weekly entry
+  const ownTxns = allTxns.filter(t => t.type !== 'INCOME' || !isEmployeeSale(t));
+
   // This month vs last month pace
-  const thisMonthTxns = allTxns.filter(t => t.date?.startsWith(thisMonth));
+  const thisMonthTxns = ownTxns.filter(t => t.date?.startsWith(thisMonth));
   const thisMonthIncome = incomeFor(thisMonthTxns);
   const lastMonthSameDay = `${lastMonth}-${String(dayOfMonth).padStart(2, '0')}`;
-  const lastMonthToDate = allTxns.filter(t => t.date?.startsWith(lastMonth) && t.date <= lastMonthSameDay);
+  const lastMonthToDate = ownTxns.filter(t => t.date?.startsWith(lastMonth) && t.date <= lastMonthSameDay);
   const lastMonthPace = incomeFor(lastMonthToDate);
   
   if (lastMonthPace > 0 && dayOfMonth >= 5) {
@@ -1022,21 +1025,21 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
         icon: paceChange > 0 ? '📈' : '📉',
         type: paceChange > 0 ? 'success' : 'warning',
         text: paceChange > 0 
-          ? `You're ${paceChange}% ahead of last month's pace!`
-          : `Income is ${Math.abs(paceChange)}% behind last month's pace.`
+          ? `Your services and tips are ${paceChange}% ahead of last month's pace!`
+          : `Your services and tips are ${Math.abs(paceChange)}% behind last month's pace.`
       });
     }
   }
   
   // Yesterday was exceptional
   const yesterday = addDays(today, -1);
-  const yesterdayIncome = incomeFor(allTxns.filter(t => t.date === yesterday));
+  const yesterdayIncome = incomeFor(ownTxns.filter(t => t.date === yesterday));
   const thisMonthDays = {};
   thisMonthTxns.forEach(t => {
     if (!thisMonthDays[t.date]) thisMonthDays[t.date] = 0;
     if (t.type === 'INCOME') thisMonthDays[t.date] += (t.serviceAmount||0) + (t.tipAmount||0);
   });
-  const dailyIncomes = Object.values(thisMonthDays);
+  const dailyIncomes = Object.values(thisMonthDays).filter(v => v > 0);
   const avgDaily = dailyIncomes.length > 0 ? dailyIncomes.reduce((a,b) => a+b, 0) / dailyIncomes.length : 0;
   
   if (yesterdayIncome > avgDaily * 1.5 && yesterdayIncome > 200) {
@@ -1050,16 +1053,17 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
   }
   
   // Clients overdue
-  const clientLastVisit = {};
+  const clientLastVisit = {}, clientVisits = {};
   allTxns.filter(t => t.type === 'INCOME' && t.clientName).forEach(t => {
-    const name = t.clientName.trim();
+    const name = t.clientName.trim().toLowerCase();
+    (clientVisits[name] = clientVisits[name] || new Set()).add(t.date);
     if (!clientLastVisit[name] || t.date > clientLastVisit[name]) {
       clientLastVisit[name] = t.date;
     }
   });
   const overdueClients = Object.entries(clientLastVisit).filter(([name, lastVisit]) => {
     const days = Math.floor((new Date(today) - new Date(lastVisit)) / 86400000);
-    return days >= 45 && days <= 90;
+    return clientVisits[name].size >= 3 && days >= 45 && days <= 90;
   });
   
   if (overdueClients.length > 0) {
@@ -1074,22 +1078,11 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
   
   // Booth rent outstanding
   if (allRenters.length > 0) {
-    const currentWS = getWeekStart(today);
-    const lastWS = addDays(currentWS, -7);
-    let outstanding = 0;
-    let overdueCount = 0;
-    
-    allRenters.filter(r => rentedInWeek(r, lastWS)).forEach(r => {
-      ensureRateHistory(r);
-      const rate = getRateForWeek(r, lastWS);
-      const pmt = allRentPmts.find(p => p.renterId === r.id && p.weekStart === lastWS);
-      if (pmt && pmt.vacation) return; // rent-free vacation week — not behind
-      if (!pmt || pmt.amount < rate) {
-        outstanding += rate - (pmt?.amount || 0);
-        overdueCount++;
-      }
-    });
-    
+    const lastWS = addDays(getWeekStart(today), -7);
+    const owing  = allRenters.map(r => rentLedger(r, allRentPmts).owes).filter(x => x >= 0.01);
+    const outstanding  = owing.reduce((s, x) => s + x, 0);
+    const overdueCount = owing.length;
+
     if (overdueCount > 0) {
       insights.push({
         key: `rent_overdue_${lastWS}`,
@@ -1105,8 +1098,8 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
   if (dayOfWeek >= 3 && dayOfWeek <= 5) {
     const thisWeekStart = getWeekStart(today);
     const lastWeekStart = addDays(thisWeekStart, -7);
-    const thisWeekIncome = incomeFor(allTxns.filter(t => t.date >= thisWeekStart && t.date <= today));
-    const lastWeekSamePoint = incomeFor(allTxns.filter(t => t.date >= lastWeekStart && t.date < addDays(lastWeekStart, dayOfWeek)));
+    const thisWeekIncome = incomeFor(ownTxns.filter(t => t.date >= thisWeekStart && t.date <= today));
+    const lastWeekSamePoint = incomeFor(ownTxns.filter(t => t.date >= lastWeekStart && t.date < addDays(lastWeekStart, dayOfWeek)));
     
     if (lastWeekSamePoint > 0) {
       const weekChange = Math.round(((thisWeekIncome - lastWeekSamePoint) / lastWeekSamePoint) * 100);
@@ -1125,8 +1118,8 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
   }
   
   // YTD milestone
-  const ytdIncome = incomeFor(allTxns.filter(t => t.date?.startsWith(thisYear)));
-  const milestones = [10000, 25000, 50000, 75000, 100000, 150000, 200000];
+  const ytdIncome = bookTotals({ txns: allTxns, sums: [], rent: allRentPmts }, `${thisYear}-01-01`, today).income;
+  const milestones = [10000, 25000, 50000, 75000, 100000, 150000, 200000, 250000, 300000];
   const lastMilestone = milestones.filter(m => ytdIncome >= m).pop();
   const nextMilestone = milestones.find(m => ytdIncome < m);
   
@@ -1136,7 +1129,7 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
       priority: 88,
       icon: '🎉',
       type: 'success',
-      text: `You passed ${fmt(lastMilestone)} this year! Next: ${fmt(nextMilestone)}`
+      text: `Salon income passed ${fmt(lastMilestone)} this year!${nextMilestone ? ` Next: ${fmt(nextMilestone)}` : ''}`
     });
   }
   
@@ -1153,7 +1146,7 @@ function generateSmartInsights(allTxns, allMExp, allRenters, allRentPmts) {
       priority: 40,
       icon: '⭐',
       type: 'info',
-      text: `${topClient[0]} is your top client this quarter (${fmt(topClient[1])}).`
+      text: `${escapeHTML(topClient[0])} is your top client of the last 90 days (${fmt(topClient[1])}).`
     });
   }
   
@@ -1225,11 +1218,9 @@ async function buildDashboard() {
     const everyRenter = await db.renters.toArray(); // includes former renters
     const allRenters = everyRenter.filter(isCurrentRenter);
     const allRentPmts = await db.rentPayments.toArray();
+    const books = { txns: allTxns, sums: allSums, rent: allRentPmts, renters: everyRenter };
 
-    // Employee income categories (excluded from personal service metrics)
-    const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)'];
-    const isPersonalService = (t) => t.type === 'INCOME' && !employeeCategories.includes(t.category);
-    const isEmployeeIncome = (t) => t.type === 'INCOME' && employeeCategories.includes(t.category);
+    const isPersonalService = (t) => t.type === 'INCOME' && !isEmployeeSale(t);
 
     const today     = todayStr();
     const now       = new Date();
@@ -1247,15 +1238,16 @@ async function buildDashboard() {
     const lastWS   = addDays(thisWS, -7);
     const dayNames = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 
-    // Day-by-day income for this week and last week
+    // Day-by-day services and tips for this week and last week. Employee sales arrive
+    // as one weekly entry, so they would distort a day-by-day comparison.
     const thisWeekDays = [];
     const lastWeekDays = [];
     for (let i = 0; i < 7; i++) {
       const thisDayStr = addDays(thisWS, i);
       const lastDayStr = addDays(lastWS, i);
-      const thisInc = allTxns.filter(t => t.date === thisDayStr && t.type === 'INCOME')
+      const thisInc = allTxns.filter(t => t.date === thisDayStr && isPersonalService(t))
         .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-      const lastInc = allTxns.filter(t => t.date === lastDayStr && t.type === 'INCOME')
+      const lastInc = allTxns.filter(t => t.date === lastDayStr && isPersonalService(t))
         .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
       thisWeekDays.push(thisInc);
       lastWeekDays.push(lastInc);
@@ -1280,50 +1272,28 @@ async function buildDashboard() {
     const allDayVals = [...thisWeekDays, ...lastWeekDays];
     const maxDayVal = Math.max(...allDayVals, 1);
 
-    // ---- Month to date ----
-    const mtdIncome = allTxns.filter(t => t.date?.startsWith(curMonthStr) && t.type === 'INCOME')
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const mtdDailyExp   = allTxns.filter(t => t.date?.startsWith(curMonthStr) && t.type === 'EXPENSE' && !t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const mtdMonthlyExp = allTxns.filter(t => t.date?.startsWith(curMonthStr) && t.type === 'EXPENSE' && t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const mtdExpenses = mtdDailyExp + mtdMonthlyExp;
-    const mtdNet = mtdIncome - mtdExpenses;
+    // ---- Month, and the year through the end of that month ----
+    const [mFrom, mTo] = monthRange(viewYear, viewMonth);
+    const M = bookTotals(books, mFrom, mTo);
+    const Y = bookTotals(books, `${viewYear}-01-01`, mTo);
+    const mtdIncome = M.income, mtdExpenses = M.exp, mtdNet = M.net;
     const mtdMargin = mtdIncome > 0 ? Math.round((mtdNet / mtdIncome) * 100) : 0;
 
-    // Last month for comparison
+    // Last month. A month still in progress is compared with last month to the same day.
     const prevMonth = viewMonth === 1 ? 12 : viewMonth - 1;
     const prevYear  = viewMonth === 1 ? viewYear - 1 : viewYear;
     const prevMonthStr = `${prevYear}-${String(prevMonth).padStart(2,'0')}`;
-    const prevMonthIncome = allTxns.filter(t => t.date?.startsWith(prevMonthStr) && t.type === 'INCOME')
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const monthChange = prevMonthIncome > 0
-      ? Math.round(((mtdIncome - prevMonthIncome) / prevMonthIncome) * 100) : 0;
+    const [pFrom, pTo] = monthRange(prevYear, prevMonth);
+    const PM = bookTotals(books, pFrom, pTo);
+    const sameDay = `${prevMonthStr}-${today.slice(8)}`;
+    const PMsame = isCurrentMonth && sameDay < pTo ? bookTotals(books, pFrom, sameDay) : PM;
+    const prevMonthIncome = PMsame.income;
+    const monthChange = Math.round(pctChange(mtdIncome, prevMonthIncome) || 0);
+    const prevLabel = PMsame === PM ? '' : ` by the ${Number(today.slice(8))}${['th','st','nd','rd'][(d => d > 3 && d < 21 ? 0 : d % 10 < 4 ? d % 10 : 0)(Number(today.slice(8)))]}`;
 
-    // ---- YTD ----
     const yearStr = String(viewYear);
-    const ytdIncome = allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'INCOME')
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const ytdDailyExp   = allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'EXPENSE' && !t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const ytdMonthlyExp = allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'EXPENSE' && t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const ytdExpenses = ytdDailyExp + ytdMonthlyExp;
-    const ytdRentCollected = allRentPmts.filter(p => p.datePaid?.startsWith(yearStr))
-      .reduce((s,p) => s + (p.amount||0), 0);
-
-    // ---- Avg per client (personal services only) ----
-    const mtdSums = allSums.filter(s => s.date?.startsWith(curMonthStr));
-    const mtdClients = mtdSums.reduce((s,d) => s + (d.clientsSeen||0), 0);
-    const mtdPersonalIncome = allTxns.filter(t => t.date?.startsWith(curMonthStr) && isPersonalService(t))
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const avgPerClient = mtdClients > 0 ? mtdPersonalIncome / mtdClients : 0;
-
-    const prevMoSums = allSums.filter(s => s.date?.startsWith(prevMonthStr));
-    const prevMoClients = prevMoSums.reduce((s,d) => s + (d.clientsSeen||0), 0);
-    const prevMoPersonalIncome = allTxns.filter(t => t.date?.startsWith(prevMonthStr) && isPersonalService(t))
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const prevAvgPerClient = prevMoClients > 0 ? prevMoPersonalIncome / prevMoClients : 0;
+    const ytdIncome = Y.income, ytdExpenses = Y.exp;
+    const avgPerClient = M.perClient || 0, prevAvgPerClient = PM.perClient || 0;
 
     // ---- Tip rate (personal services only) ----
     const mtdServices = allTxns.filter(t => t.date?.startsWith(curMonthStr) && isPersonalService(t))
@@ -1343,21 +1313,32 @@ async function buildDashboard() {
     // ---- Forecasting ----
     const daysInMonth = new Date(viewYear, viewMonth, 0).getDate();
     const dayOfMonth = isCurrentMonth ? now.getDate() : daysInViewMonth;
-    // Count actual working days (days with income entries) this month
-    const workingDays = new Set(allTxns.filter(t => t.date?.startsWith(curMonthStr) && t.type === 'INCOME').map(t => t.date)).size;
-    const dailyAvg = workingDays > 0 ? mtdIncome / workingDays : 0;
-    // Estimate remaining working days (use ratio of working days so far)
-    const workdayRatio = dayOfMonth > 0 ? workingDays / dayOfMonth : 0;
-    const estRemainingWorkdays = Math.round((daysInMonth - dayOfMonth) * workdayRatio);
-    const projectedMonth = mtdIncome + (dailyAvg * estRemainingWorkdays);
+    const mtdSales = M.services + M.employee + M.tips;
+    const workingDays = M.daysWorked;
+    const dailyAvg = workingDays > 0 ? mtdSales / workingDays : 0;
+    const estRemainingWorkdays = isCurrentMonth && dayOfMonth > 0 ? Math.round((daysInMonth - dayOfMonth) * workingDays / dayOfMonth) : 0;
+    const projectedMonth = mtdSales + (dailyAvg * estRemainingWorkdays);
 
-    // Monthly avg for annual projection (use months with data)
-    const monthsWithData = new Set(allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'INCOME').map(t => t.date?.substring(0,7))).size;
-    const avgMonthlyIncome = monthsWithData > 0 ? ytdIncome / monthsWithData : mtdIncome;
-    const projectedAnnualIncome = avgMonthlyIncome * 12;
-    const projectedAnnualRent = allRenters.reduce((s,r) => s + getCurrentRate(r), 0) * 52;
+    // Year: what is in so far, plus the last 12 months' pace for the days left.
+    // Rent: what is in so far, plus each remaining week at each renter's own rate.
+    const yearOpen = viewYear === now.getFullYear();
+    const FY = bookTotals(books, `${viewYear}-01-01`, `${viewYear}-12-31`);
+    const H  = healthFigures(allTxns, allRentPmts, everyRenter, today);
+    const yearShareLeft = yearOpen ? (H.daysInYear - H.dayOfYear) / H.daysInYear : 0;
+    const projectedAnnualIncome = FY.services + FY.employee + FY.tips + H.base.services * yearShareLeft;
+    let rentStillDue = 0;
+    if (yearOpen) {
+      everyRenter.forEach(r => {
+        ensureRateHistory(r);
+        const paidWeeks = new Set(allRentPmts.filter(p => p.renterId === r.id).map(p => p.weekStart));
+        for (let ws = getWeekStart(today); getWeekDue(ws) <= `${viewYear}-12-31`; ws = addDays(ws, 7)) {
+          if (rentedInWeek(r, ws) && !paidWeeks.has(ws)) rentStillDue += getRateForWeek(r, ws);
+        }
+      });
+    }
+    const projectedAnnualRent = FY.rent + rentStillDue;
     const projectedTotalRevenue = projectedAnnualIncome + projectedAnnualRent;
-    const ytdTotalRevenue = ytdIncome + ytdRentCollected;
+    const ytdTotalRevenue = FY.income;
 
     // ---- Month trend (last 6 months) ----
     const trendMonths = [];
@@ -1366,8 +1347,7 @@ async function buildDashboard() {
       let tY = viewYear;
       while (tM <= 0) { tM += 12; tY--; }
       const ms = `${tY}-${String(tM).padStart(2,'0')}`;
-      const inc = allTxns.filter(t => t.date?.startsWith(ms) && t.type === 'INCOME')
-        .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
+      const inc = bookTotals(books, ...monthRange(tY, tM)).income;
       trendMonths.push({ month: tM, year: tY, income: inc, isCurrent: i === 0 });
     }
     const maxTrend = Math.max(...trendMonths.map(m => m.income), 1);
@@ -1383,121 +1363,47 @@ async function buildDashboard() {
     const weekRenters   = everyRenter.filter(r => rentedInWeek(r, rentDisplayWS));
     const rentExpected  = weekRenters.reduce((s,r) => s + (vacationRenterIds.has(r.id) ? 0 : getRateForWeek(r, rentDisplayWS)), 0);
     const rentersPaid   = new Set(weekRentPmts.map(p => p.renterId)).size;
-    const rentOutstanding = Math.max(0, rentExpected - rentCollected);
+    const rentOutstanding = weekRenters.reduce((s, r) => {
+      if (vacationRenterIds.has(r.id)) return s;
+      const paid = weekRentPmts.filter(p => p.renterId === r.id).reduce((x, p) => x + (p.amount || 0), 0);
+      return s + Math.max(0, getRateForWeek(r, rentDisplayWS) - paid);
+    }, 0);
     const rentWeekLabel = 'Last Week';
 
     // ---- Alerts ----
     const alerts = [];
 
-    // Late rent payments — check ALL completed weeks, accounting for partial payments
-    const prevWS = addDays(ws, -7); // Last completed week
-    const yearStartWS = getWeekStart(`${viewYear}-01-01`); // Don't go before this year
-    
-    allRenters.forEach(r => {
-      ensureRateHistory(r);
-      const renterPmts = allRentPmts.filter(p => p.renterId === r.id);
-      // Rent-free vacation weeks are excused — they owe nothing and aren't "late"
-      const vacationWeeks = new Set(renterPmts.filter(p => p.vacation).map(p => p.weekStart));
-
-      // Build a map of weekStart → amount paid for this renter
-      const paidByWeek = {};
-      renterPmts.forEach(p => {
-        paidByWeek[p.weekStart] = (paidByWeek[p.weekStart] || 0) + (p.amount || 0);
-      });
-      
-      // Start limit: renter start date or Jan 1 of current year, whichever is later
-      const renterStart = r.startDate ? getWeekStart(r.startDate) : yearStartWS;
-      const startLimit = renterStart > yearStartWS ? renterStart : yearStartWS;
-      
-      let checkWS = prevWS;
-      let unpaidWeeks = 0;
-      let partialWeeks = 0;
-      let totalOwed = 0;
-      
-      while (checkWS >= startLimit) {
-        if (vacationWeeks.has(checkWS)) { checkWS = addDays(checkWS, -7); continue; }
-        const rate = getRateForWeek(r, checkWS);
-        const paid = paidByWeek[checkWS] || 0;
-        const shortfall = rate - paid;
-
-        if (shortfall > 0.01) {
-          totalOwed += shortfall;
-          if (paid < 0.01) {
-            unpaidWeeks++;
-          } else {
-            partialWeeks++;
-          }
-        }
-        checkWS = addDays(checkWS, -7);
-      }
-
-      // Check late pattern from actual payments (excluding excused vacation weeks)
-      const sortedPmts = renterPmts.filter(p => !p.vacation).sort((a,b) => b.weekStart.localeCompare(a.weekStart)).slice(0, 6);
-      const lateCount = sortedPmts.filter(p => getRentStatus(p.weekStart, p.datePaid) === 'late').length;
-
-      if (totalOwed > 0.01) {
-        const weekDetail = [];
-        if (unpaidWeeks > 0) weekDetail.push(`${unpaidWeeks} unpaid`);
-        if (partialWeeks > 0) weekDetail.push(`${partialWeeks} partial`);
-        
-        alerts.push({
-          type: 'danger',
-          icon: '🔴',
-          title: `${escapeHTML(r.name)} owes ${fmt(totalOwed)}`,
-          sub: `${weekDetail.join(', ')} week${(unpaidWeeks + partialWeeks) > 1 ? 's' : ''}${lateCount >= 3 ? ` · Pattern: late ${lateCount} of last 6 payments` : ''}`,
-          priority: 1
-        });
-      }
-    });
-
-    // YTD rent collection summary - only for current month
-    if (isCurrentMonth && everyRenter.length > 0) {
-      let ytdExpected = 0;
-      let ytdCollected = 0;
-      const yearStart = `${viewYear}-01-01`;
-      
-      // Includes former renters up to their end date, because their payments
-      // are part of the collected total. Rent-free weeks are not expected.
+    // Unpaid rent. Same balances as the Booth Rent report, and they carry over New Year's.
+    if (isCurrentMonth) {
+      const plural = (n, w) => `${n} ${w} week${n !== 1 ? 's' : ''}`;
+      let owedTotal = 0;
       everyRenter.forEach(r => {
-        ensureRateHistory(r);
-        const startLimit = r.startDate && r.startDate > yearStart ? getWeekStart(r.startDate) : getWeekStart(yearStart);
-        const freeWeeks = new Set(allRentPmts.filter(p => p.renterId === r.id && p.vacation).map(p => p.weekStart));
-        let wk = startLimit;
-        while (wk <= prevWS) {
-          if (rentedInWeek(r, wk) && !freeWeeks.has(wk)) ytdExpected += getRateForWeek(r, wk);
-          wk = addDays(wk, 7);
-        }
+        const L = rentLedger(r, allRentPmts);
+        if (L.owes < 0.01) return;
+        owedTotal += L.owes;
+        const recent = L.weeks.filter(w => w.amount > 0).slice(-6);
+        const late   = recent.filter(w => w.status === 'late').length;
+        alerts.push({
+          type: 'danger', icon: '🔴', priority: 1,
+          title: `${escapeHTML(r.name)} owes ${fmt(L.owes)}`,
+          sub: [L.unpaid ? plural(L.unpaid, 'unpaid') : '', L.short ? plural(L.short, 'short') : '',
+                isCurrentRenter(r) ? '' : 'former renter', late >= 3 ? `late ${late} of last ${recent.length} payments` : ''].filter(Boolean).join(' · ')
+        });
       });
-      
-      ytdCollected = allRentPmts
-        .filter(p => p.datePaid >= yearStart && p.datePaid <= todayStr())
-        .reduce((s,p) => s + (p.amount || 0), 0);
-      
-      const ytdOutstanding = Math.max(0, ytdExpected - ytdCollected);
-      const collectionPct = ytdExpected > 0 ? Math.round((ytdCollected / ytdExpected) * 100) : 100;
-      
-      if (ytdOutstanding > 0) {
-        alerts.push({
-          type: 'warn',
-          icon: '⚠️',
-          title: `${fmt(ytdOutstanding)} booth rent outstanding YTD`,
-          sub: `Collected ${fmt(ytdCollected)} of ${fmt(ytdExpected)} expected (${collectionPct}%)`,
-          priority: 2
-        });
-      } else {
-        alerts.push({
-          type: 'good',
-          icon: '✅',
-          title: 'Booth rent fully collected YTD',
-          sub: `${fmt(ytdCollected)} collected · ${collectionPct}% collection rate`,
-          priority: 5
-        });
+
+      if (everyRenter.length > 0) {
+        const all  = everyRenter.map(r => rentLedger(r, allRentPmts, viewYear));
+        const due  = all.reduce((s, L) => s + L.expected, 0);
+        const paid = all.reduce((s, L) => s + L.paid, 0);
+        const sub  = `${viewYear}: ${fmt(paid)} paid of ${fmt(due)} due${due > 0 ? ` (${Math.round((paid / due) * 100)}%)` : ''}`;
+        alerts.push(owedTotal > 0
+          ? { type: 'warn', icon: '⚠️', title: `${fmt(owedTotal)} booth rent still owed`, sub, priority: 2 }
+          : { type: 'good', icon: '✅', title: 'Booth rent fully collected', sub, priority: 5 });
       }
     }
 
     // Tips trend (personal services only)
-    const prevMoTips = allTxns.filter(t => t.date?.startsWith(prevMonthStr) && isPersonalService(t))
-      .reduce((s,t) => s + (t.tipAmount||0), 0);
+    const prevMoTips = PMsame.tips;
     if (prevMoTips > 0 && mtdTips > 0) {
       const tipChange = Math.round(((mtdTips - prevMoTips) / prevMoTips) * 100);
       if (Math.abs(tipChange) >= 10) {
@@ -1505,7 +1411,7 @@ async function buildDashboard() {
           type: tipChange > 0 ? 'good' : 'warn',
           icon: tipChange > 0 ? '📈' : '📉',
           title: `Tips ${tipChange > 0 ? 'up' : 'down'} ${Math.abs(tipChange)}% this month`,
-          sub: `${fmt(mtdTips)} vs ${fmt(prevMoTips)} last month · Avg tip rate: ${tipRate}%`,
+          sub: `${fmt(mtdTips)} vs ${fmt(prevMoTips)} in ${monthName(prevMonth)}${prevLabel} · Avg tip rate: ${tipRate}%`,
           priority: 3
         });
       }
@@ -1519,24 +1425,20 @@ async function buildDashboard() {
           type: apcChange > 0 ? 'good' : 'info',
           icon: '💡',
           title: `Avg ${fmt(avgPerClient)} per client this month`,
-          sub: `${apcChange > 0 ? 'Up' : 'Down'} from ${fmt(prevAvgPerClient)} in ${monthName(prevMonth)}${apcChange > 0 ? ' · Higher-value services trending upward' : ''}`,
+          sub: `${apcChange > 0 ? 'Up' : 'Down'} from ${fmt(prevAvgPerClient)} in ${monthName(prevMonth)}`,
           priority: 4
         });
       }
     }
 
     // Expense alert
-    const prevMoDailyExp   = allTxns.filter(t => t.date?.startsWith(prevMonthStr) && t.type === 'EXPENSE' && !t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const prevMoMonthlyExp = allTxns.filter(t => t.date?.startsWith(prevMonthStr) && t.type === 'EXPENSE' && t.recurring)
-      .reduce((s,t) => s + (t.amount||0), 0);
-    const prevMoTotalExp = prevMoDailyExp + prevMoMonthlyExp;
+    const prevMoTotalExp = PMsame.exp;
     if (prevMoTotalExp > 0 && mtdExpenses > prevMoTotalExp * 1.2) {
       alerts.push({
         type: 'warn',
         icon: '⚠️',
         title: 'Expenses higher than last month',
-        sub: `${fmt(mtdExpenses)} vs ${fmt(prevMoTotalExp)} in ${monthName(prevMonth)}`,
+        sub: `${fmt(mtdExpenses)} vs ${fmt(prevMoTotalExp)} in ${monthName(prevMonth)}${prevLabel}`,
         priority: 3
       });
     }
@@ -1571,7 +1473,7 @@ async function buildDashboard() {
         <div style="font-size:32px;font-weight:800;color:var(--text);letter-spacing:-1px;">${fmt(thisWeekTotal)}</div>
         ${lastWeekSamePoint > 0 ? `<div style="font-size:15px;font-weight:700;padding:2px 8px;border-radius:6px;background:${paceDir==='up'?'#E8F5E8':'#FDE8E8'};color:${paceDir==='up'?'var(--success)':'var(--danger)'};">${paceArrow} ${Math.abs(weekPaceChange)}%</div>` : ''}
       </div>
-      <div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;">vs ${fmt(lastWeekSamePoint)} prior week ${lastWeekTotal > lastWeekSamePoint ? `(${fmt(lastWeekTotal)} final)` : ''}</div>
+      <div style="font-size:13px;color:var(--text-muted);margin-bottom:14px;">Your services and tips, vs ${fmt(lastWeekSamePoint)} prior week ${lastWeekTotal > lastWeekSamePoint ? `(${fmt(lastWeekTotal)} final)` : ''}</div>
 
       <div style="display:flex;align-items:flex-end;gap:6px;height:60px;">
         ${dayNames.map((d, i) => {
@@ -1596,9 +1498,9 @@ async function buildDashboard() {
     html += `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 16px;margin-bottom:12px;">
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);">
-        <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;margin-bottom:4px;">${isCurrentMonth ? 'Month to Date' : mShort[viewMonth] + ' Total'}</div>
+        <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;margin-bottom:4px;">${isCurrentMonth ? 'Income This Month' : mShort[viewMonth] + ' Income'}</div>
         <div style="font-size:22px;font-weight:700;color:var(--success);">${fmt(mtdIncome)}</div>
-        ${prevMonthIncome > 0 ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${monthChange >= 0 ? '↑' : '↓'} ${Math.abs(monthChange)}% vs ${mShort[prevMonth]}</div>` : ''}
+        ${prevMonthIncome > 0 ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${monthChange >= 0 ? '↑' : '↓'} ${Math.abs(monthChange)}% vs ${mShort[prevMonth]}${prevLabel}</div>` : '<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Income</div>'}
       </div>
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);">
         <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;margin-bottom:4px;">${isCurrentMonth ? 'Net Profit MTD' : 'Net Profit'}</div>
@@ -1608,12 +1510,12 @@ async function buildDashboard() {
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);">
         <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;margin-bottom:4px;">YTD Income</div>
         <div style="font-size:22px;font-weight:700;">${fmt(ytdIncome)}</div>
-        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Services + Tips</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Services, employee, tips, rent</div>
       </div>
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);">
         <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;margin-bottom:4px;">YTD Expenses</div>
         <div style="font-size:22px;font-weight:700;color:var(--danger);">${fmt(ytdExpenses)}</div>
-        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">Daily + Monthly</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${mShort[1]}${viewMonth > 1 ? `–${mShort[viewMonth]}` : ''} ${viewYear}</div>
       </div>
     </div>`;
 
@@ -1660,43 +1562,43 @@ async function buildDashboard() {
 
       <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-light);">
         <div>
-          <div style="font-size:14px;font-weight:500;">${isCurrentMonth ? 'Projected This Month' : mShort[viewMonth] + ' Final Income'}</div>
-          <div style="font-size:11px;color:var(--text-muted);">Based on ${workingDays} working days avg of ${fmt(dailyAvg)}</div>
+          <div style="font-size:14px;font-weight:500;">${isCurrentMonth ? 'Projected This Month' : mShort[viewMonth] + ' Final'}</div>
+          <div style="font-size:11px;color:var(--text-muted);">Services, employee and tips. ${workingDays} days worked, avg ${fmt(dailyAvg)}</div>
         </div>
         <div style="font-size:18px;font-weight:700;color:var(--success);text-align:right;">${fmt(projectedMonth)}</div>
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-light);">
         <div>
-          <div style="font-size:14px;font-weight:500;">Projected Annual Income</div>
-          <div style="font-size:11px;color:var(--text-muted);">At current monthly pace</div>
+          <div style="font-size:14px;font-weight:500;">${yearOpen ? 'Projected' : viewYear} Services, Employee & Tips</div>
+          <div style="font-size:11px;color:var(--text-muted);">${yearOpen ? "So far, plus the last 12 months' pace" : 'Full year'}</div>
         </div>
         <div style="font-size:18px;font-weight:700;color:var(--plum);text-align:right;">${fmt(projectedAnnualIncome)}</div>
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-light);">
         <div>
-          <div style="font-size:14px;font-weight:500;">Projected Annual Booth Rent</div>
-          <div style="font-size:11px;color:var(--text-muted);">${allRenters.length} renters × ${fmt(allRenters.length > 0 ? getCurrentRate(allRenters[0]) || 140 : 140)}/wk × 52 wks</div>
+          <div style="font-size:14px;font-weight:500;">${yearOpen ? 'Projected' : viewYear} Booth Rent</div>
+          <div style="font-size:11px;color:var(--text-muted);">${yearOpen ? `Received so far${rentStillDue > 0 ? `, plus ${fmt(rentStillDue)} for weeks left` : ''}` : 'Received'}</div>
         </div>
         <div style="font-size:18px;font-weight:700;color:var(--success);text-align:right;">${fmt(projectedAnnualRent)}</div>
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;">
-        <div style="font-size:14px;font-weight:700;">Projected Total Revenue</div>
+        <div style="font-size:14px;font-weight:700;">${yearOpen ? 'Projected ' : ''}${viewYear} Total</div>
         <div style="font-size:20px;font-weight:700;color:var(--text);text-align:right;">${fmt(projectedTotalRevenue)}</div>
       </div>
 
       <div style="margin-top:14px;">
         <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:6px;">
-          <span>YTD Progress</span>
-          <span>${fmt(ytdTotalRevenue)} of ~${fmt(projectedTotalRevenue)}</span>
+          <span>${yearOpen ? 'So far' : 'Full year'}</span>
+          <span>${fmt(ytdTotalRevenue)} of ${yearOpen ? '~' : ''}${fmt(projectedTotalRevenue)}</span>
         </div>
         <div style="height:8px;background:var(--bg-input);border-radius:4px;overflow:hidden;">
           <div style="height:100%;border-radius:4px;background:linear-gradient(90deg,var(--plum),#C49BA5);width:${Math.min(100, Math.round((ytdTotalRevenue / Math.max(projectedTotalRevenue,1)) * 100))}%;"></div>
         </div>
         <div style="text-align:right;font-size:10px;color:var(--text-muted);margin-top:4px;">
-          ${viewMonth} of 12 months (${Math.round((viewMonth / 12) * 100)}% of year)
+          ${yearOpen ? `Day ${H.dayOfYear} of ${H.daysInYear}` : ''}
         </div>
       </div>
     </div>`;
@@ -1743,7 +1645,7 @@ async function buildDashboard() {
       </div>
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);text-align:center;">
         <div style="font-size:24px;margin-bottom:6px;">🏆</div>
-        <div style="font-size:18px;font-weight:700;color:var(--plum);">${topService ? topService[0] : '—'}</div>
+        <div style="font-size:18px;font-weight:700;color:var(--plum);">${topService ? escapeHTML(topService[0]) : '—'}</div>
         <div style="font-size:11px;color:var(--text-muted);">Top service by $</div>
       </div>
       <div style="background:var(--bg-card);border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,0.04);text-align:center;">
@@ -5084,7 +4986,7 @@ async function renderReportInner() {
         <div class="report-controls" style="flex-wrap:wrap; gap:8px;">
           <input type="date" class="report-input" id="r-cat-from" value="${new Date().getFullYear()}-01-01">
           <span style="color:var(--text-muted)">to</span>
-          <input type="date" class="report-input" id="r-cat-to" value="${todayStr()}">
+          <input type="date" class="report-input" id="r-cat-to" value="${yearNow}-12-31">
           <button class="report-btn" onclick="runCategoryReport()">View</button>
         </div>
         <div class="report-body" id="report-output"></div>
@@ -5116,7 +5018,7 @@ async function renderReportInner() {
             <option value="q2">Q2 (Apr–Jun)</option>
             <option value="q3">Q3 (Jul–Sep)</option>
             <option value="q4">Q4 (Oct–Dec)</option>
-            <option value="ytd">Year to Date</option>
+            <option value="ytd">Full Year</option>
             <option value="range">Date Range</option>
           </select>
           <input type="number" class="report-input" id="r-pnl-year" value="${yearNow}" min="2020" max="2099" style="max-width:80px" inputmode="numeric" onchange="runPnlReport()">
@@ -5159,7 +5061,7 @@ async function renderReportInner() {
             <option value="all">All Time</option>
           </select>
           <select class="report-input" id="r-emp-year" style="width:90px;" onchange="runEmployeeReport()">
-            ${[2024, 2025, 2026, 2027].map(y => 
+            ${Array.from({ length: Math.max(4, yearNow - 2022) }, (_, i) => yearNow - i).map(y => 
               `<option value="${y}" ${y === new Date().getFullYear() ? 'selected' : ''}>${y}</option>`
             ).join('')}
           </select>
@@ -5205,6 +5107,10 @@ async function renderReportInner() {
               <option value="mfj">Married Filing Jointly</option>
             </select>
           </div>
+          <div style="flex:2;min-width:160px;">
+            <label style="font-size:12px;color:var(--text-muted);display:block;margin-bottom:4px;">Other household income</label>
+            <input type="number" class="report-input" id="r-tax-other" min="0" inputmode="decimal" placeholder="Spouse's wages, etc." style="width:100%;">
+          </div>
           <button class="report-btn" onclick="runTaxEstimateReport()">Calculate</button>
         </div>
         <div class="report-body" id="report-output"></div>
@@ -5222,7 +5128,7 @@ async function renderReportInner() {
           </div>
           <div style="flex:1; min-width:200px;">
             <label style="font-size:12px; color:var(--text-muted); display:block; margin-bottom:4px;">To Date</label>
-            <input type="date" class="report-input" id="r-exp-to" value="${todayStr()}">
+            <input type="date" class="report-input" id="r-exp-to" value="${yearNow}-12-31">
           </div>
         </div>
         <div class="report-body">
@@ -5278,9 +5184,7 @@ async function runEmployeeReport() {
       break;
     case 'last30':
       endDate = todayStr();
-      const d = new Date();
-      d.setDate(d.getDate() - 30);
-      startDate = d.toISOString().split('T')[0];
+      startDate = addDays(endDate, -29);
       break;
     case 'all':
       startDate = '2020-01-01';
@@ -5289,7 +5193,7 @@ async function runEmployeeReport() {
     case 'ytd':
     default:
       startDate = `${year}-01-01`;
-      endDate = todayStr();
+      endDate = `${year}-12-31`;
       break;
   }
   
@@ -5374,7 +5278,6 @@ async function runEmployeeReport() {
   );
   
   let totalPay = 0, totalTaxes = 0;
-  let payWeeks = 0, commissionWeeks = 0, hourlyWeeks = 0;
   
   expenseTxns.forEach(t => {
     const weekStart = getWeekStart(t.date);
@@ -5390,37 +5293,25 @@ async function runEmployeeReport() {
     } else {
       totalPay += amt;
       weeklyData[weekStart].pay += amt;
-      payWeeks++;
-      
-      // Estimate commission vs hourly based on if pay is ~50% of services
-      // This is a rough heuristic - commission would be close to 50%
-      if (weeklyData[weekStart].services > 0) {
-        const ratio = weeklyData[weekStart].pay / weeklyData[weekStart].services;
-        if (ratio >= 0.45 && ratio <= 0.55) {
-          commissionWeeks++;
-        } else {
-          hourlyWeeks++;
-        }
-      }
     }
   });
-  
+
   const totalCost = totalPay + totalTaxes;
   const netProfit = totalServices - totalCost;
   const profitMargin = totalServices > 0 ? ((netProfit / totalServices) * 100).toFixed(1) : 0;
 
   // Sort weeks for display
   const sortedWeeks = Object.keys(weeklyData).sort().reverse();
-  const weeksWorked = sortedWeeks.filter(w => weeklyData[w].services > 0 || weeklyData[w].pay > 0).length;
+  const weeksWorked = sortedWeeks.filter(w => weeklyData[w].services > 0).length;
 
-  const BOOTH_RATE = 140;
+  const BOOTH_RATE = usualBoothRate(await db.renters.toArray());
   const boothRenterNet = BOOTH_RATE * weeksWorked;
   const boothDiff = netProfit - boothRenterNet;
   const employeeIsBetter = boothDiff >= 0;
   
   // Format period label
   const periodLabels = {
-    'ytd': `Year to Date ${year}`,
+    'ytd': `${year}`,
     'q1': `Q1 ${year} (Jan-Mar)`,
     'q2': `Q2 ${year} (Apr-Jun)`,
     'q3': `Q3 ${year} (Jul-Sep)`,
@@ -5486,7 +5377,8 @@ async function runEmployeeReport() {
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <div>
             <div style="font-weight:600;">Net Profit to Annette (Employee)</div>
-            <div style="font-size:12px; opacity:0.8;">${profitMargin}% margin</div>
+            <div style="font-size:12px; opacity:0.8;">Before card fees and supplies</div>
+            <div style="font-size:12px; opacity:0.8;">${profitMargin}% of sales</div>
           </div>
           <span style="font-size:24px; font-weight:700;">${fmt(netProfit)}</span>
         </div>
@@ -5535,10 +5427,10 @@ async function runEmployeeReport() {
         <div style="margin-top:20px;">
           <div style="font-weight:600; margin-bottom:12px;">Weekly Breakdown</div>
           <div style="max-height:300px; overflow-y:auto;">
-            ${sortedWeeks.slice(0, 20).map(week => {
+            ${sortedWeeks.map(week => {
               const w = weeklyData[week];
               const weekNet = w.services - w.pay - w.taxes;
-              if (w.services === 0 && w.pay === 0) return '';
+              if (!w.services && !w.pay && !w.taxes) return '';
               return `
                 <div style="display:flex; justify-content:space-between; padding:10px; background:var(--cream); border-radius:6px; margin-bottom:6px; font-size:13px;">
                   <div>
@@ -5571,12 +5463,10 @@ async function runClientBook() {
 
   const allTxns = await db.transactions.toArray();
 
-  // Employee categories to exclude
-  const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)'];
 
   // Build client map from all income transactions with clientName
   const clientMap = {};
-  allTxns.filter(t => t.type === 'INCOME' && t.clientName && t.clientName.trim() && !employeeCategories.includes(t.category)).forEach(t => {
+  allTxns.filter(t => t.type === 'INCOME' && t.clientName && t.clientName.trim() && !isEmployeeSale(t)).forEach(t => {
     const name = t.clientName.trim();
     // Normalize key: lowercase for grouping, keep original for display
     const key = name.toLowerCase();
@@ -5607,13 +5497,14 @@ async function runClientBook() {
   let clients = Object.values(clientMap).map(c => {
     c.visits.sort((a, b) => b.date.localeCompare(a.date)); // newest first
     const lastVisit = c.visits[0]?.date || '';
-    const daysSince = lastVisit ? Math.floor((new Date() - new Date(lastVisit + 'T12:00:00')) / 86400000) : 999;
-    const avgTicket = c.visits.length > 0 ? c.totalSpend / c.visits.length : 0;
+    const daysSince = lastVisit ? Math.round((new Date(todayStr() + 'T12:00:00') - new Date(lastVisit + 'T12:00:00')) / 86400000) : 999;
+    const visitCount = new Set(c.visits.map(v => v.date)).size; // two services on one day are one visit
+    const avgTicket = visitCount > 0 ? c.totalSpend / visitCount : 0;
     const topService = Object.entries(c.services).sort((a, b) => b[1] - a[1])[0];
 
     return {
       name: c.name,
-      visitCount: c.visits.length,
+      visitCount,
       totalSpend: c.totalSpend,
       avgTicket,
       lastVisit,
@@ -5661,7 +5552,7 @@ async function runClientBook() {
       </div>
       <div style="background:var(--bg-card);border-radius:10px;padding:12px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,0.04);">
         <div style="font-size:22px;font-weight:700;color:var(--success);">${fmt(avgSpendAll)}</div>
-        <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;">Avg Lifetime Spend</div>
+        <div style="font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);font-weight:600;">Avg Spend per Client</div>
       </div>
       <div style="background:var(--bg-card);border-radius:10px;padding:12px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,0.04);">
         <div style="font-size:22px;font-weight:700;">${avgVisitsAll.toFixed(1)}</div>
@@ -5673,14 +5564,14 @@ async function runClientBook() {
       </div>
     </div>
 
-    ${clients.map(c => {
-      const lastVisitLabel = c.daysSince === 0 ? 'Today' :
+    ${clients.map((c, idx) => {
+      const lastVisitLabel = c.daysSince <= 0 ? 'Today' :
         c.daysSince === 1 ? 'Yesterday' :
         c.daysSince < 7 ? `${c.daysSince} days ago` :
         c.daysSince < 30 ? `${Math.floor(c.daysSince / 7)} wk${Math.floor(c.daysSince/7)>1?'s':''} ago` :
         `${Math.floor(c.daysSince / 30)} mo${Math.floor(c.daysSince/30)>1?'s':''} ago`;
       const overdueFlag = c.daysSince >= 28;
-      const safeId = c.name.replace(/[^a-zA-Z0-9]/g,'_');
+      const safeId = `c${idx}`;
 
       return `
       <div class="client-card" style="background:var(--bg-card);border-radius:12px;padding:14px 16px;margin-bottom:8px;box-shadow:0 1px 3px rgba(0,0,0,0.04);cursor:pointer;" onclick="toggleClientDetail('client-${safeId}')">
@@ -5893,37 +5784,200 @@ function copyReportText() {
   });
 }
 
+// ----------------------------------------------------------------
+// REPORT MATH
+// Every report adds up its numbers here, so two reports for the same
+// dates always agree. Income = services + employee sales + tips + booth
+// rent received. Net = income - expenses.
+// ----------------------------------------------------------------
+function isEmployeeSale(t) { return t.type === 'INCOME' && (t.category || '').includes('Vagaro Income'); }
+function isEmployeeCost(t) { return t.type === 'EXPENSE' && t.category === 'Employee Pay'; }
+
+async function loadBooks() {
+  const [txns, sums, rent, renters] = await Promise.all([
+    db.transactions.toArray(), db.dailySummary.toArray(),
+    db.rentPayments.toArray(), db.renters.toArray(),
+  ]);
+  return { txns, sums, rent, renters };
+}
+
+function bookTotals(books, from, to, withoutEmployee = false) {
+  const r = {
+    services: 0, employee: 0, tips: 0, rent: 0, rentCount: 0, dailyExp: 0, monthlyExp: 0,
+    own: 0, clients: 0, hours: 0, daysWorked: 0, daysWithHours: 0, entries: 0, txns: [],
+  };
+  const days = {};
+  const day  = d => (days[d] = days[d] || { own: 0, names: new Set(), unnamed: 0, logged: 0, hours: 0 });
+
+  books.txns.forEach(t => {
+    if (!t.date || t.date < from || t.date > to) return;
+    if (withoutEmployee && (isEmployeeSale(t) || isEmployeeCost(t))) return;
+    r.entries++;
+    r.txns.push(t);
+    if (t.type === 'INCOME') {
+      const svc = t.serviceAmount || 0, tip = t.tipAmount || 0;
+      r.tips += tip;
+      if (isEmployeeSale(t)) { r.employee += svc; return; }
+      r.services += svc;
+      r.own += svc + tip;
+      const d = day(t.date), name = (t.clientName || '').trim().toLowerCase();
+      d.own += svc + tip;
+      if (name) d.names.add(name); else d.unnamed++;
+    } else if (t.type === 'EXPENSE') {
+      if (t.recurring) r.monthlyExp += t.amount || 0; else r.dailyExp += t.amount || 0;
+    }
+  });
+  books.sums.forEach(s => {
+    if (!s.date || s.date < from || s.date > to) return;
+    const d = day(s.date);
+    d.logged += s.clientsSeen || 0;
+    d.hours  += s.hoursWorked || 0;
+  });
+  books.rent.forEach(p => {
+    if (!p.datePaid || p.datePaid < from || p.datePaid > to || p.vacation) return;
+    r.rent += p.amount || 0;
+    r.rentCount++;
+  });
+
+  // Clients: the count logged for the day, or the day's entries if none was logged.
+  // Income per hour only uses days that have hours logged.
+  let hourIncome = 0;
+  Object.values(days).forEach(d => {
+    const seen = d.logged || (d.names.size + d.unnamed);
+    r.clients += seen;
+    r.hours   += d.hours;
+    if (seen > 0 || d.own > 0) r.daysWorked++;
+    if (d.hours > 0) { r.daysWithHours++; hourIncome += d.own; }
+  });
+
+  r.exp       = r.dailyExp + r.monthlyExp;
+  r.income    = r.services + r.employee + r.tips + r.rent;
+  r.net       = r.income - r.exp;
+  r.perClient = r.clients > 0 ? r.own / r.clients : null;
+  r.perHour   = r.hours > 0 ? hourIncome / r.hours : null;
+  return r;
+}
+
+function monthRange(year, month) {
+  const ms = `${year}-${String(month).padStart(2, '0')}`;
+  return [`${ms}-01`, `${ms}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`];
+}
+
+const WITHOUT_EMPLOYEE_NOTE = '<div style="text-align:center;font-size:12px;color:var(--plum);margin-bottom:8px;font-weight:500;">Without employee sales and pay. Booth rent and all other expenses are still included.</div>';
+
+function formatDateYear(dateStr) {
+  return new Date(dateStr + 'T12:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+// The rate most current renters pay, for "what would a booth renter bring in" figures
+function usualBoothRate(renters) {
+  const counts = {};
+  renters.filter(isCurrentRenter).forEach(r => { const x = getCurrentRate(ensureRateHistory({ ...r })); if (x > 0) counts[x] = (counts[x] || 0) + 1; });
+  const best = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || b - a)[0];
+  return best ? Number(best) : 140;
+}
+
+function hoursNote(r) {
+  return r.hours > 0 && r.daysWithHours < r.daysWorked
+    ? `<div style="font-size:11px;color:var(--text-muted);margin-top:8px;">Hours are logged for ${r.daysWithHours} of ${r.daysWorked} days worked. $/Hour uses only those days.</div>` : '';
+}
+
+// Percent change, or null when there is nothing to compare with
+function pctChange(now, before) {
+  return before ? ((now - before) / Math.abs(before)) * 100 : null;
+}
+
+// ---- Booth rent ledger ----
+// One renter's weeks and balance. A week counts once it is over, and belongs to
+// the year its Saturday due date falls in. Leave year out for the full balance, or
+// pass beforeYear for what was left over from earlier years.
+function rentLedger(renter, allPayments, year, beforeYear = false) {
+  const r       = ensureRateHistory({ ...renter });
+  const mine    = allPayments.filter(p => p.renterId === r.id && p.weekStart);
+  const real    = mine.filter(p => !p.vacation).map(p => p.weekStart).sort();
+  const thisWeek = getWeekStart(todayStr());
+  const lastDue  = addDays(thisWeek, -7);
+  const inYear   = ws => !year || (beforeYear ? getWeekDue(ws) < `${year}-01-01` : getWeekDue(ws).startsWith(String(year)));
+
+  // Nobody owes for weeks before the app started tracking rent
+  const tracking = allPayments.reduce((min, p) => p.weekStart && p.weekStart < min ? p.weekStart : min, thisWeek);
+  let from = r.startDate ? getWeekStart(r.startDate) : (real[0] || tracking);
+  if (from < tracking) from = tracking;
+  if (real[0] && real[0] < from) from = real[0];
+
+  const finalWS = r.endDate ? getWeekStart(r.endDate)
+    : r.status === 'active' ? null : (real[real.length - 1] || '');
+  const to = finalWS !== null && finalWS < lastDue ? finalWS : lastDue;
+
+  const L = { weeks: [], expected: 0, paid: 0, ahead: 0, ontime: 0, late: 0, short: 0, unpaid: 0, vacation: 0, from };
+  for (let ws = from; ws <= to; ws = addDays(ws, 7)) {
+    if (!inYear(ws)) continue;
+    const pays = mine.filter(p => p.weekStart === ws).sort((a, b) => (a.datePaid || '').localeCompare(b.datePaid || ''));
+    const rate = getRateForWeek(r, ws);
+    const w = { ws, rate, amount: 0, payment: pays[pays.length - 1] || null, count: pays.length };
+    if (pays.some(p => p.vacation)) {
+      w.status = 'vacation';
+    } else {
+      let paidInFull = null;
+      pays.forEach(p => {
+        w.amount += p.amount || 0;
+        if (!paidInFull && w.amount >= rate - 0.01) paidInFull = p.datePaid;
+      });
+      L.expected += rate;
+      w.status = paidInFull ? getRentStatus(ws, paidInFull) : w.amount > 0 ? 'short' : 'unpaid';
+    }
+    L[w.status]++;
+    L.weeks.push(w);
+  }
+  mine.forEach(p => {
+    if (p.vacation || !inYear(p.weekStart)) return;
+    if (p.weekStart <= lastDue) L.paid += p.amount || 0; else L.ahead += p.amount || 0;
+  });
+  L.due       = L.weeks.length - L.vacation;
+  L.balance   = Math.round((L.expected - L.paid) * 100) / 100;
+  L.owes      = Math.max(0, L.balance);
+  L.overpaid  = Math.max(0, -L.balance);
+  L.onTimePct = L.due > 0 ? Math.round((L.ontime / L.due) * 100) : 0;
+  return L;
+}
+
 // ---- Daily Report ----
 async function runDailyReport() {
-  const date = document.getElementById('r-date')?.value || state.selectedDate;
-  const txns = await db.transactions.where('date').equals(date).toArray();
-  const sum  = await db.dailySummary.where('date').equals(date).first();
-
-  const income   = txns.filter(t => t.type === 'INCOME');
-  const expenses = txns.filter(t => t.type === 'EXPENSE');
-  const svcTotal = income.reduce((s,t) => s + (t.serviceAmount||0), 0);
-  const tipTotal = income.reduce((s,t) => s + (t.tipAmount||0), 0);
-  const expTotal = expenses.reduce((s,t) => s + (t.amount||0), 0);
+  const date  = document.getElementById('r-date')?.value || state.selectedDate;
+  const books = await loadBooks();
+  const r     = bookTotals(books, date, date);
+  const names = {};
+  books.renters.forEach(x => { names[x.id] = x.name; });
+  const income   = r.txns.filter(t => t.type === 'INCOME');
+  const expenses = r.txns.filter(t => t.type === 'EXPENSE');
+  const rentPaid = books.rent.filter(p => p.datePaid === date && !p.vacation);
 
   document.getElementById('report-output').innerHTML = `
     <div class="report-section-title">${formatDateDisplay(date)}</div>
     <div class="report-stat-grid">
-      <div class="report-stat"><div class="report-stat-label">Services</div><div class="report-stat-value green">${fmt(svcTotal)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Tips</div><div class="report-stat-value gold">${fmt(tipTotal)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(expTotal)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Net</div><div class="report-stat-value plum">${fmt(svcTotal+tipTotal-expTotal)}</div></div>
-      ${sum ? `
-      <div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${sum.clientsSeen}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Hours</div><div class="report-stat-value">${sum.hoursWorked}</div></div>
-      ` : ''}
+      <div class="report-stat"><div class="report-stat-label">Total Income</div><div class="report-stat-value green">${fmt(r.income)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(r.exp)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Services</div><div class="report-stat-value green">${fmt(r.services)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Tips</div><div class="report-stat-value gold">${fmt(r.tips)}</div></div>
+      ${r.employee > 0 ? `<div class="report-stat"><div class="report-stat-label">Employee Sales</div><div class="report-stat-value green">${fmt(r.employee)}</div></div>` : ''}
+      ${r.rent > 0 ? `<div class="report-stat"><div class="report-stat-label">Booth Rent</div><div class="report-stat-value green">${fmt(r.rent)}</div></div>` : ''}
+      <div class="report-stat"><div class="report-stat-label">Net</div><div class="report-stat-value plum">${fmt(r.net)}</div></div>
+      ${r.clients > 0 ? `<div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${r.clients}</div></div>` : ''}
+      ${r.hours > 0 ? `<div class="report-stat"><div class="report-stat-label">Hours</div><div class="report-stat-value">${r.hours}</div></div>` : ''}
     </div>
-    ${income.length > 0 ? `
+    ${income.length + rentPaid.length > 0 ? `
       <div class="report-white-card">
         <div class="report-section-title">Income Breakdown</div>
         ${income.map(t=>`
           <div class="report-row">
-            <div><div class="report-row-label">${t.category}</div><div class="report-row-sub">${t.paymentMethod||''}</div></div>
+            <div><div class="report-row-label">${escapeHTML(t.category || 'Other')}</div><div class="report-row-sub">${escapeHTML(t.paymentMethod||'')}</div></div>
             <div class="report-row-value income">+${fmt((t.serviceAmount||0)+(t.tipAmount||0))}</div>
+          </div>
+        `).join('')}
+        ${rentPaid.map(p=>`
+          <div class="report-row">
+            <div><div class="report-row-label">Booth Rent</div><div class="report-row-sub">${escapeHTML(names[p.renterId] || '')} · week of ${formatDateShort(p.weekStart)}</div></div>
+            <div class="report-row-value income">+${fmt(p.amount)}</div>
           </div>
         `).join('')}
       </div>
@@ -5933,13 +5987,13 @@ async function runDailyReport() {
         <div class="report-section-title">Expense Breakdown</div>
         ${expenses.map(t=>`
           <div class="report-row">
-            <div><div class="report-row-label">${t.category}</div><div class="report-row-sub">${t.notes||''}</div></div>
+            <div><div class="report-row-label">${escapeHTML(t.category || 'Other')}</div><div class="report-row-sub">${escapeHTML(t.notes||'')}</div></div>
             <div class="report-row-value expense">-${fmt(t.amount)}</div>
           </div>
         `).join('')}
       </div>
     ` : ''}
-    ${txns.length === 0 ? `<p style="color:var(--text-muted);text-align:center;padding:30px 0;">No entries for this date.</p>` : ''}
+    ${r.entries + rentPaid.length === 0 ? `<p style="color:var(--text-muted);text-align:center;padding:30px 0;">No entries for this date.</p>` : ''}
   `;
 }
 
@@ -6008,147 +6062,72 @@ function navigateMonth(direction) {
 async function runWeeklyReport() {
   const pickedDate = document.getElementById('r-week-date')?.value || state.selectedDate;
   const weekStart  = getWeekStart(pickedDate);
-  const personalOnly = document.getElementById('r-week-personal')?.checked || false;
-  
-  // Categories to exclude when "Personal Only" is checked
-  const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)', 'Employee Pay'];
-  
+  const noEmp = document.getElementById('r-week-personal')?.checked || false;
+
   // Update the date picker to show the Monday (start of week)
   const dateInput = document.getElementById('r-week-date');
-  if (dateInput && dateInput.value !== weekStart) {
-    dateInput.value = weekStart;
-  }
+  if (dateInput && dateInput.value !== weekStart) dateInput.value = weekStart;
 
-  let weeklyIncome = 0, weeklyTips = 0, weeklyExp = 0, weeklyClients = 0, weeklyHours = 0;
-  const rows = [];
+  const books = await loadBooks();
+  const week  = ws => bookTotals(books, ws, addDays(ws, 6), noEmp);
+  const r     = week(weekStart);
+  const rows  = [0,1,2,3,4,5,6].map(i => addDays(weekStart, i))
+    .map(d => ({ d, ...bookTotals(books, d, d, noEmp) }))
+    .filter(x => x.entries > 0 || x.rent > 0 || x.clients > 0);
 
-  for (let i = 0; i < 7; i++) {
-    const d    = addDays(weekStart, i);
-    let txns = await db.transactions.where('date').equals(d).toArray();
-    
-    // Filter out employee categories if personal only
-    if (personalOnly) {
-      txns = txns.filter(t => !employeeCategories.includes(t.category));
-    }
-    
-    const sum  = await db.dailySummary.where('date').equals(d).first();
-    const inc  = txns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.serviceAmount||0),0);
-    const tips = txns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.tipAmount||0),0);
-    const exp  = txns.filter(t=>t.type==='EXPENSE').reduce((s,t)=>s+(t.amount||0),0);
-    const cls  = sum ? sum.clientsSeen : 0;
-    const hrs  = sum ? (sum.hoursWorked || 0) : 0;
-    weeklyIncome  += inc;
-    weeklyTips    += tips;
-    weeklyExp     += exp;
-    weeklyClients += cls;
-    weeklyHours   += hrs;
-    if (txns.length > 0 || sum) {
-      rows.push({ d, inc, tips, exp, cls, hrs, net: inc+tips-exp });
-    }
-  }
-  
-  // Calculate comparison stats
-  let comparisonHTML = '';
-  const isCurrentWeek = getWeekStart(todayStr()) === weekStart;
-  
-  if (isCurrentWeek) {
-    let allTxns = await db.transactions.toArray();
-    
-    // Filter for personal only comparison too
-    if (personalOnly) {
-      allTxns = allTxns.filter(t => !employeeCategories.includes(t.category));
-    }
-    
-    // Last week
-    const lastWeekStart = addDays(weekStart, -7);
-    let lastWeekIncome = 0;
-    for (let i = 0; i < 7; i++) {
-      const d = addDays(lastWeekStart, i);
-      const dayIncome = allTxns
-        .filter(t => t.date === d && t.type === 'INCOME')
-        .reduce((s, t) => s + (t.serviceAmount || 0) + (t.tipAmount || 0), 0);
-      lastWeekIncome += dayIncome;
-    }
-    
-    // 4 weeks ago (monthly comparison)
-    const fourWeeksStart = addDays(weekStart, -28);
-    let fourWeeksIncome = 0;
-    for (let i = 0; i < 7; i++) {
-      const d = addDays(fourWeeksStart, i);
-      const dayIncome = allTxns
-        .filter(t => t.date === d && t.type === 'INCOME')
-        .reduce((s, t) => s + (t.serviceAmount || 0) + (t.tipAmount || 0), 0);
-      fourWeeksIncome += dayIncome;
-    }
-    
-    const totalCurrentIncome = weeklyIncome + weeklyTips;
-    
-    const calcChange = (current, previous) => {
-      if (previous === 0) return current > 0 ? 100 : 0;
-      return ((current - previous) / previous) * 100;
-    };
-    
-    const vsLastWeek = calcChange(totalCurrentIncome, lastWeekIncome);
-    const vsFourWeeks = calcChange(totalCurrentIncome, fourWeeksIncome);
-    
-    const formatChange = (change, prevAmount) => {
-      if (prevAmount === 0 && change === 0) {
-        return '<span style="color:var(--text-muted); font-size:14px;">No data</span>';
-      }
-      const arrow = change > 0 ? '↑' : change < 0 ? '↓' : '→';
-      const color = change > 0 ? '#2D7A4C' : change < 0 ? '#C13838' : '#999';
-      const percent = Math.abs(change).toFixed(0);
-      return `
-        <div style="color:${color};">
-          <span class="comparison-arrow">${arrow}</span><span class="comparison-percent">${percent}%</span>
-        </div>
-      `;
-    };
-    
-    comparisonHTML = `
-      <div class="comparison-cards" style="margin-top:16px;">
+  // A week still in progress is compared with the same days of the earlier week
+  const today      = todayStr();
+  const inProgress = getWeekStart(today) === weekStart;
+  const dayCount   = inProgress ? Math.round((new Date(today + 'T12:00:00') - new Date(weekStart + 'T12:00:00')) / 86400000) : 6;
+  const card = (label, ws) => {
+    const before = bookTotals(books, ws, addDays(ws, dayCount), noEmp).income;
+    const now    = inProgress ? bookTotals(books, weekStart, today, noEmp).income : r.income;
+    const change = pctChange(now, before);
+    const color  = change > 0 ? '#2D7A4C' : change < 0 ? '#C13838' : '#999';
+    return `
         <div class="comparison-card">
-          <div class="comparison-label">vs Last Week</div>
-          <div class="comparison-value">${formatChange(vsLastWeek, lastWeekIncome)}</div>
-          <div class="comparison-amount">${fmt(lastWeekIncome)}</div>
-        </div>
-        <div class="comparison-card">
-          <div class="comparison-label">vs 4 Weeks Ago</div>
-          <div class="comparison-value">${formatChange(vsFourWeeks, fourWeeksIncome)}</div>
-          <div class="comparison-amount">${fmt(fourWeeksIncome)}</div>
-        </div>
-      </div>
-    `;
-  }
-
-  const personalLabel = personalOnly ? '<div style="text-align:center;font-size:12px;color:var(--plum);margin-bottom:8px;font-weight:500;">✨ Personal Performance Only</div>' : '';
+          <div class="comparison-label">${label}</div>
+          <div class="comparison-value">${change === null
+            ? '<span style="color:var(--text-muted); font-size:14px;">No data</span>'
+            : `<div style="color:${color};"><span class="comparison-arrow">${change > 0 ? '↑' : change < 0 ? '↓' : '→'}</span><span class="comparison-percent">${Math.abs(change).toFixed(0)}%</span></div>`}</div>
+          <div class="comparison-amount">${fmt(before)}${inProgress ? ' by the same day' : ''}</div>
+        </div>`;
+  };
 
   document.getElementById('report-output').innerHTML = `
-    ${personalLabel}
+    ${noEmp ? WITHOUT_EMPLOYEE_NOTE : ''}
     <div class="report-section-title">Week of ${formatDateShort(weekStart)}</div>
     <div class="report-stat-grid">
-      <div class="report-stat"><div class="report-stat-label">Total Income</div><div class="report-stat-value green">${fmt(weeklyIncome)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Tips</div><div class="report-stat-value gold">${fmt(weeklyTips)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(weeklyExp)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Net</div><div class="report-stat-value plum">${fmt(weeklyIncome+weeklyTips-weeklyExp)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${weeklyClients}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Hours</div><div class="report-stat-value">${weeklyHours}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Avg/Client</div><div class="report-stat-value">${weeklyClients>0?fmt((weeklyIncome+weeklyTips)/weeklyClients):'—'}</div></div>
-      <div class="report-stat"><div class="report-stat-label">$/Hour</div><div class="report-stat-value">${weeklyHours>0?fmt((weeklyIncome+weeklyTips)/weeklyHours):'—'}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Total Income</div><div class="report-stat-value green">${fmt(r.income)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(r.exp)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Services</div><div class="report-stat-value green">${fmt(r.services)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Tips</div><div class="report-stat-value gold">${fmt(r.tips)}</div></div>
+      ${noEmp ? '' : `<div class="report-stat"><div class="report-stat-label">Employee Sales</div><div class="report-stat-value green">${fmt(r.employee)}</div></div>`}
+      <div class="report-stat"><div class="report-stat-label">Booth Rent</div><div class="report-stat-value green">${fmt(r.rent)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Net</div><div class="report-stat-value plum">${fmt(r.net)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${r.clients}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Hours</div><div class="report-stat-value">${r.hours}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Avg/Client</div><div class="report-stat-value">${r.perClient === null ? '—' : fmt(r.perClient)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">$/Hour</div><div class="report-stat-value">${r.perHour === null ? '—' : fmt(r.perHour)}</div></div>
     </div>
-    ${comparisonHTML}
+    <div style="font-size:11px;color:var(--text-muted);margin-top:8px;">Clients, Avg/Client and $/Hour are your own clients, not your employee's.</div>
+    ${hoursNote(r)}
+    <div class="comparison-cards" style="margin-top:16px;">
+      ${card('vs Week Before', addDays(weekStart, -7))}
+      ${card('vs 4 Weeks Before', addDays(weekStart, -28))}
+    </div>
     ${rows.length > 0 ? `
     <div class="report-white-card">
       <div class="report-section-title">Daily Breakdown</div>
-      ${rows.map(r=>`
+      ${rows.map(x=>`
         <div class="report-row">
           <div>
-            <div class="report-row-label">${formatDateShort(r.d)}</div>
-            <div class="report-row-sub">${r.cls} clients · ${r.hrs}h</div>
+            <div class="report-row-label">${formatDateShort(x.d)}</div>
+            <div class="report-row-sub">${x.clients} clients${x.hours > 0 ? ` · ${x.hours}h` : ''}${x.rent > 0 ? ` · rent +${fmt(x.rent)}` : ''}</div>
           </div>
           <div style="text-align:right">
-            <div class="report-row-value income">+${fmt(r.inc+r.tips)}</div>
-            <div style="font-size:12px; color:var(--danger)">-${fmt(r.exp)}</div>
+            <div class="report-row-value income">+${fmt(x.income)}</div>
+            <div style="font-size:12px; color:var(--danger)">-${fmt(x.exp)}</div>
           </div>
         </div>
       `).join('')}
@@ -6161,54 +6140,15 @@ async function runWeeklyReport() {
 async function runMonthlyReport() {
   const month = parseInt(document.getElementById('r-month')?.value) || state.selectedMonth;
   const year  = parseInt(document.getElementById('r-year')?.value)  || state.selectedYear;
-  const personalOnly = document.getElementById('r-month-personal')?.checked || false;
-  
-  // Categories to exclude when "Personal Only" is checked
-  const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)', 'Employee Pay'];
+  const noEmp = document.getElementById('r-month-personal')?.checked || false;
 
-  const monthStr = `${year}-${String(month).padStart(2,'0')}`;
-  let allTxns  = await db.transactions.toArray();
-  
-  // Filter out employee categories if personal only
-  if (personalOnly) {
-    allTxns = allTxns.filter(t => !employeeCategories.includes(t.category));
-  }
-  
-  const txns     = allTxns.filter(t => t.date && t.date.startsWith(monthStr));
+  const r = bookTotals(await loadBooks(), ...monthRange(year, month), noEmp);
+  const { services: svcTotal, tips: tipTotal, employee: empTotal, rent: rentTotal, dailyExp: dExpTotal, monthlyExp: mExpTotal,
+          exp: totalExp, income: totalIncome, net, clients: totalClients, hours: totalHours } = r;
+  const dExpense = r.txns.filter(t => t.type === 'EXPENSE' && !t.recurring);
+  const mExps    = r.txns.filter(t => t.type === 'EXPENSE' && t.recurring);
 
-  const sums     = await db.dailySummary.toArray();
-
-  const income   = txns.filter(t => t.type === 'INCOME');
-  let dExpense = txns.filter(t => t.type === 'EXPENSE' && !t.recurring);
-  let mExps    = txns.filter(t => t.type === 'EXPENSE' && t.recurring);
-
-  // Filter employee categories if personal only
-  if (personalOnly) {
-    dExpense = dExpense.filter(t => !employeeCategories.includes(t.category));
-    mExps    = mExps.filter(t => !employeeCategories.includes(t.category));
-  }
-
-  const svcTotal  = income.reduce((s,t)=>s+(t.serviceAmount||0),0);
-  const tipTotal  = income.reduce((s,t)=>s+(t.tipAmount||0),0);
-  const dExpTotal = dExpense.reduce((s,t)=>s+(t.amount||0),0);
-  const mExpTotal = mExps.reduce((s,e)=>s+(e.amount||0),0);
-  const totalExp  = dExpTotal + mExpTotal;
-
-  const allRentPmts = await db.rentPayments.toArray();
-  const monthRent   = allRentPmts.filter(p => p.datePaid && p.datePaid.startsWith(monthStr));
-  const rentTotal   = monthRent.reduce((s,p)=>s+(p.amount||0),0);
-  const renters     = await db.renters.where('status').equals('active').toArray();
-  const expectedRent = renters.reduce((s,r)=>s+getCurrentRate(r),0) * 4;
-
-  // Net profit calculation: Services + Tips + Booth Rent (income from renters) - Expenses
-  const net       = svcTotal + tipTotal + rentTotal - totalExp;
-  const totalIncome = svcTotal + tipTotal + rentTotal;
-
-  const monthSums    = sums.filter(s => s.date && s.date.startsWith(monthStr));
-  const totalClients = monthSums.reduce((s,d)=>s+(d.clientsSeen||0),0);
-  const totalHours   = monthSums.reduce((s,d)=>s+(d.hoursWorked||0),0);
-
-  const personalLabel = personalOnly ? '<div style="text-align:center;font-size:12px;color:var(--plum);margin-bottom:8px;font-weight:500;">✨ Personal Performance Only</div>' : '';
+  const personalLabel = noEmp ? WITHOUT_EMPLOYEE_NOTE : '';
 
   document.getElementById('report-output').innerHTML = `
     ${personalLabel}
@@ -6228,6 +6168,13 @@ async function runMonthlyReport() {
         <div class="report-stat-value green">${fmt(tipTotal)}</div>
       </div>
       
+      ${empTotal > 0 ? `
+      <div class="report-stat" style="background:rgba(123, 203, 138, 0.1); border-radius:6px; padding:12px; margin-bottom:6px;">
+        <div class="report-stat-label"><span style="color:var(--success); font-size:18px; margin-right:4px;">+</span> Employee Sales</div>
+        <div class="report-stat-value green">${fmt(empTotal)}</div>
+      </div>
+      ` : ''}
+
       ${rentTotal > 0 ? `
       <div class="report-stat" style="background:rgba(123, 203, 138, 0.1); border-radius:6px; padding:12px; margin-bottom:6px;">
         <div class="report-stat-label"><span style="color:var(--success); font-size:18px; margin-right:4px;">+</span> Booth Rent</div>
@@ -6254,6 +6201,11 @@ async function runMonthlyReport() {
           <div class="report-stat-value red">${fmt(mExpTotal)}</div>
         </div>
         
+        <div class="report-stat" style="background:rgba(193, 56, 56, 0.18); border-radius:6px; padding:14px; border:2px solid var(--danger);">
+          <div class="report-stat-label" style="font-weight:700;"><span style="color:var(--danger); font-size:20px; margin-right:4px;">=</span> Total Expenses</div>
+          <div class="report-stat-value red" style="font-size:22px; font-weight:800;">${fmt(totalExp)}</div>
+        </div>
+
         <div style="border-top:3px solid var(--success); margin:10px 0; padding-top:10px;">
           <div class="report-stat" style="background:rgba(123, 203, 138, 0.25); border-radius:6px; padding:16px; border:3px solid var(--success);">
             <div class="report-stat-label" style="font-weight:700; font-size:16px;"><span style="color:var(--success); font-size:22px; margin-right:4px;">=</span> Net Profit</div>
@@ -6275,17 +6227,19 @@ async function runMonthlyReport() {
           </div>
           <div class="report-stat">
             <div class="report-stat-label">Avg/Client</div>
-            <div class="report-stat-value">${totalClients > 0 ? fmt((svcTotal + tipTotal) / totalClients) : '—'}</div>
+            <div class="report-stat-value">${r.perClient === null ? '—' : fmt(r.perClient)}</div>
           </div>
           <div class="report-stat">
             <div class="report-stat-label">$/Hour</div>
-            <div class="report-stat-value">${totalHours > 0 ? fmt((svcTotal + tipTotal) / totalHours) : '—'}</div>
+            <div class="report-stat-value">${r.perHour === null ? '—' : fmt(r.perHour)}</div>
           </div>
         </div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:8px;">These four are your own clients, not your employee's.</div>
+        ${hoursNote(r)}
       </div>
     </div>
 
-    ${(svcTotal + tipTotal + rentTotal) > 0 ? `
+    ${totalIncome > 0 ? `
     <div class="report-white-card">
       <div class="report-section-title">Income Sources</div>
       <div class="pie-chart-wrap">
@@ -6305,7 +6259,7 @@ async function runMonthlyReport() {
     <div class="report-white-card">
       <div class="report-section-title">Booth Rent Collected</div>
       <div class="report-row"><div class="report-row-label">Collected</div><div class="report-row-value income">+${fmt(rentTotal)}</div></div>
-      <div class="report-row"><div class="report-row-label">Payments</div><div class="report-row-value">${monthRent.length}</div></div>
+      <div class="report-row"><div class="report-row-label">Payments</div><div class="report-row-value">${r.rentCount}</div></div>
     </div>` : ''}
     ${mExps.length > 0 ? `
     <div class="report-white-card">
@@ -6320,10 +6274,11 @@ async function runMonthlyReport() {
   `;
 
   // Income sources pie
-  if ((svcTotal + tipTotal + rentTotal) > 0) {
+  if (totalIncome > 0) {
         const incLabels = [], incVals = [];
     if (svcTotal  > 0) { incLabels.push('Services');    incVals.push(svcTotal); }
     if (tipTotal  > 0) { incLabels.push('Tips');        incVals.push(tipTotal); }
+    if (empTotal  > 0) { incLabels.push('Employee Sales'); incVals.push(empTotal); }
     if (rentTotal > 0) { incLabels.push('Booth Rent');  incVals.push(rentTotal); }
     drawPie('pie-monthly-income', incLabels, incVals);
   } else {
@@ -6346,421 +6301,104 @@ async function runMonthlyReport() {
 
 // ---- Month Compare Report ----
 async function runMonthCompareReport() {
-  const allTxns = await db.transactions.toArray();
-  
-  // Current period
-  const currentTxns = allTxns.filter(t => {
-    const [y, m] = t.date.split('-');
-    return parseInt(y) === state.selectedYear && parseInt(m) === state.selectedMonth;
-  });
-  
-  const currentIncome = currentTxns.filter(t => t.type === 'INCOME');
-  const currentExpenses = currentTxns.filter(t => t.type === 'EXPENSE');
-  const currentTotalIncome = currentIncome.reduce((s, t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-  const currentTotalExpense = currentExpenses.reduce((s, t) => s + (t.amount||0), 0);
-  
-  const allMonthlyExpenses = await db.monthlyExpenses.toArray();
-  const currentMonthlyExpenses = allMonthlyExpenses.filter(e => 
-    e.year === state.selectedYear && e.month === state.selectedMonth
-  );
-  const currentMonthlyExpenseTotal = currentMonthlyExpenses.reduce((s, e) => s + (e.amount||0), 0);
-  const currentNet = currentTotalIncome - currentTotalExpense - currentMonthlyExpenseTotal;
-  
-  // Comparison period
-  const compareTxns = allTxns.filter(t => {
-    const [y, m] = t.date.split('-');
-    return parseInt(y) === state.compareYear && parseInt(m) === state.compareMonth;
-  });
-  
-  const compareIncome = compareTxns.filter(t => t.type === 'INCOME');
-  const compareExpenses = compareTxns.filter(t => t.type === 'EXPENSE');
-  const compareTotalIncome = compareIncome.reduce((s, t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-  const compareTotalExpense = compareExpenses.reduce((s, t) => s + (t.amount||0), 0);
-  
-  const compareMonthlyExpenses = allMonthlyExpenses.filter(e => 
-    e.year === state.compareYear && e.month === state.compareMonth
-  );
-  const compareMonthlyExpenseTotal = compareMonthlyExpenses.reduce((s, e) => s + (e.amount||0), 0);
-  const compareNet = compareTotalIncome - compareTotalExpense - compareMonthlyExpenseTotal;
-  
-  // Calculate changes
-  const incomeChange = currentTotalIncome - compareTotalIncome;
-  const incomeChangePercent = compareTotalIncome !== 0 ? ((incomeChange / compareTotalIncome) * 100) : 0;
-  const expenseChange = (currentTotalExpense + currentMonthlyExpenseTotal) - (compareTotalExpense + compareMonthlyExpenseTotal);
-  const expenseChangePercent = (compareTotalExpense + compareMonthlyExpenseTotal) !== 0 ? ((expenseChange / (compareTotalExpense + compareMonthlyExpenseTotal)) * 100) : 0;
-  const netChange = currentNet - compareNet;
-  const netChangePercent = compareNet !== 0 ? ((netChange / compareNet) * 100) : 0;
-  
   const out = document.getElementById('report-output');
   if (!out) return;
-  
-  out.innerHTML = `
-    <!-- Mobile-Optimized Comparison Cards -->
+  const books = await loadBooks();
+  const side  = (y, m) => {
+    const [from, to] = monthRange(y, m);
+    return { label: `${monthName(m)} ${y}`, from, to, ...bookTotals(books, from, to) };
+  };
+  out.innerHTML = compareReportHTML(side(state.selectedYear, state.selectedMonth), side(state.compareYear, state.compareMonth));
+}
+
+// Income, expense and net cards for two periods (month and date range comparisons)
+function compareReportHTML(a, b) {
+  const today = todayStr();
+  const empty = x => x.entries === 0 && x.rent === 0;
+  const open  = [a, b].filter(x => !empty(x) && x.from <= today && x.to > today);
+  const card  = (title, key, upIsGood, color) => {
+    const diff = a[key] - b[key], pct = pctChange(a[key], b[key]);
+    const good = upIsGood ? diff >= 0 : diff <= 0;
+    const tone = good ? 'var(--success)' : 'var(--danger)';
+    const amount = x => empty(x) ? '<span style="font-size:14px;color:var(--text-muted);">No entries</span>' : fmt(x[key]);
+    const parts  = x => key === 'income' && !empty(x)
+      ? `<div style="font-size:11px;color:var(--text-muted);margin-top:4px;line-height:1.5;">Services and tips ${fmt(x.services + x.tips)}<br>Employee sales ${fmt(x.employee)}<br>Booth rent ${fmt(x.rent)}</div>` : '';
+    return `
+      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid ${color};">
+        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">${title}</div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
+          ${[a, b].map(x => `<div>
+            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${x.label}</div>
+            <div style="font-size:20px; font-weight:700; color:${color};">${amount(x)}</div>${parts(x)}
+          </div>`).join('')}
+        </div>
+        ${empty(a) || empty(b) ? '' : `
+        <div style="padding-top:12px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-size:14px; color:var(--text-muted);">Change:</span>
+          <div style="text-align:right;">
+            <div style="font-size:18px; font-weight:700; color:${tone};">${diff >= 0 ? '+' : ''}${fmt(diff)}</div>
+            ${pct === null ? '' : `<div style="font-size:13px; color:${tone};">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</div>`}
+          </div>
+        </div>`}
+      </div>`;
+  };
+  return `
     <div style="display:flex; flex-direction:column; gap:16px;">
-      
-      <!-- Income Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid var(--success);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">💰 Income</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.selectedMonth)} ${state.selectedYear}</div>
-            <div style="font-size:20px; font-weight:700; color:var(--success);">${fmt(currentTotalIncome)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.compareMonth)} ${state.compareYear}</div>
-            <div style="font-size:20px; font-weight:700; color:var(--success);">${fmt(compareTotalIncome)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${incomeChange >= 0 ? '+' : ''}${fmt(incomeChange)}
-              </div>
-              <div style="font-size:13px; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${incomeChangePercent >= 0 ? '+' : ''}${incomeChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Expenses Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid var(--danger);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">💸 Expenses</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.selectedMonth)} ${state.selectedYear}</div>
-            <div style="font-size:20px; font-weight:700; color:var(--danger);">${fmt(currentTotalExpense + currentMonthlyExpenseTotal)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.compareMonth)} ${state.compareYear}</div>
-            <div style="font-size:20px; font-weight:700; color:var(--danger);">${fmt(compareTotalExpense + compareMonthlyExpenseTotal)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${expenseChange <= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${expenseChange >= 0 ? '+' : ''}${fmt(expenseChange)}
-              </div>
-              <div style="font-size:13px; color:${expenseChange <= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${expenseChangePercent >= 0 ? '+' : ''}${expenseChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Net Profit Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid ${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">📊 Net Profit</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.selectedMonth)} ${state.selectedYear}</div>
-            <div style="font-size:20px; font-weight:700; color:${currentNet >= 0 ? 'var(--success)' : 'var(--danger)'};">${fmt(currentNet)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">${monthName(state.compareMonth)} ${state.compareYear}</div>
-            <div style="font-size:20px; font-weight:700; color:${compareNet >= 0 ? 'var(--success)' : 'var(--danger)'};">${fmt(compareNet)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${netChange >= 0 ? '+' : ''}${fmt(netChange)}
-              </div>
-              <div style="font-size:13px; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${netChangePercent >= 0 ? '+' : ''}${netChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Summary Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border:2px solid var(--border);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text); display:flex; align-items:center; gap:8px;">
-          <span style="font-size:20px;">📊</span> Summary
-        </div>
-        <div style="font-size:15px; line-height:1.8; color:var(--text);">
-          <div style="margin-bottom:8px;">
-            <span style="font-size:18px;">${incomeChange >= 0 ? '✅' : '📉'}</span> 
-            <strong>Income ${incomeChange >= 0 ? 'increased' : 'decreased'}:</strong><br>
-            <span style="font-size:17px; font-weight:700; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-              ${fmt(Math.abs(incomeChange))}
-            </span>
-            <span style="color:var(--text-muted);"> (${Math.abs(incomeChangePercent).toFixed(1)}%)</span>
-          </div>
-          <div>
-            <span style="font-size:18px;">${netChange >= 0 ? '✅' : '⚠️'}</span> 
-            <strong>Net profit ${netChange >= 0 ? 'improved' : 'declined'}:</strong><br>
-            <span style="font-size:17px; font-weight:700; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-              ${fmt(Math.abs(netChange))}
-            </span>
-            <span style="color:var(--text-muted);"> (${Math.abs(netChangePercent).toFixed(1)}%)</span>
-          </div>
-        </div>
-      </div>
-      
-    </div>
-  `;
+      ${open.length ? `<div style="font-size:12px;color:var(--text-muted);">${open.map(x => x.label).join(' and ')} isn't over yet, so its totals are only part of the period.</div>` : ''}
+      ${card('💰 Income', 'income', true, 'var(--success)')}
+      ${card('💸 Expenses', 'exp', false, 'var(--danger)')}
+      ${card('📊 Net Profit', 'net', true, 'var(--plum)')}
+    </div>`;
 }
 
 // ---- Date Range Compare Report ----
 async function runDateRangeCompareReport() {
-  const allTxns = await db.transactions.toArray();
-  
-  // Helper to calculate range stats
-  const calculateRangeStats = (startDate, endDate) => {
-    const txns = allTxns.filter(t => t.date >= startDate && t.date <= endDate);
-    const income = txns.filter(t => t.type === 'INCOME');
-    const expenses = txns.filter(t => t.type === 'EXPENSE');
-    const totalIncome = income.reduce((s, t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const totalExpense = expenses.reduce((s, t) => s + (t.amount||0), 0);
-    
-    return {
-      income: totalIncome,
-      expense: totalExpense,
-      net: totalIncome - totalExpense,
-      transactionCount: txns.length
-    };
-  };
-  
-  const range1 = calculateRangeStats(state.range1Start, state.range1End);
-  const range2 = calculateRangeStats(state.range2Start, state.range2End);
-  
-  // Calculate changes
-  const incomeChange = range1.income - range2.income;
-  const incomeChangePercent = range2.income !== 0 ? ((incomeChange / range2.income) * 100) : 0;
-  const expenseChange = range1.expense - range2.expense;
-  const expenseChangePercent = range2.expense !== 0 ? ((expenseChange / range2.expense) * 100) : 0;
-  const netChange = range1.net - range2.net;
-  const netChangePercent = range2.net !== 0 ? ((netChange / range2.net) * 100) : 0;
-  
   const out = document.getElementById('report-output');
   if (!out) return;
-  
-  out.innerHTML = `
-    <!-- Mobile-Optimized Comparison Cards -->
-    <div style="display:flex; flex-direction:column; gap:16px;">
-      
-      <!-- Date Ranges Header -->
-      <div style="display:grid; grid-template-columns:1fr auto 1fr; gap:8px; padding:12px; background:var(--bg-secondary); border-radius:8px; font-size:13px;">
-        <div>
-          <div style="font-weight:600; color:var(--text); margin-bottom:4px;">Period 1</div>
-          <div style="color:var(--text-muted);">${new Date(state.range1Start).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'})} - ${new Date(state.range1End).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'})}</div>
-        </div>
-        <div style="display:flex; align-items:center; justify-content:center; font-size:18px; color:var(--text-muted); font-weight:600;">VS</div>
-        <div>
-          <div style="font-weight:600; color:var(--text); margin-bottom:4px;">Period 2</div>
-          <div style="color:var(--text-muted);">${new Date(state.range2Start).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'})} - ${new Date(state.range2End).toLocaleDateString('en-US', {month:'short', day:'numeric', year:'numeric'})}</div>
-        </div>
-      </div>
-      
-      <!-- Income Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid var(--success);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">💰 Income</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 1</div>
-            <div style="font-size:20px; font-weight:700; color:var(--success);">${fmt(range1.income)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 2</div>
-            <div style="font-size:20px; font-weight:700; color:var(--success);">${fmt(range2.income)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${incomeChange >= 0 ? '+' : ''}${fmt(incomeChange)}
-              </div>
-              <div style="font-size:13px; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${incomeChangePercent >= 0 ? '+' : ''}${incomeChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Expenses Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid var(--danger);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">💸 Expenses</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 1</div>
-            <div style="font-size:20px; font-weight:700; color:var(--danger);">${fmt(range1.expense)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 2</div>
-            <div style="font-size:20px; font-weight:700; color:var(--danger);">${fmt(range2.expense)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${expenseChange <= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${expenseChange >= 0 ? '+' : ''}${fmt(expenseChange)}
-              </div>
-              <div style="font-size:13px; color:${expenseChange <= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${expenseChangePercent >= 0 ? '+' : ''}${expenseChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Net Profit Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border-left:4px solid ${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text);">📊 Net Profit</div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:12px;">
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 1</div>
-            <div style="font-size:20px; font-weight:700; color:${range1.net >= 0 ? 'var(--success)' : 'var(--danger)'};">${fmt(range1.net)}</div>
-          </div>
-          <div>
-            <div style="font-size:12px; color:var(--text-muted); margin-bottom:4px;">Period 2</div>
-            <div style="font-size:20px; font-weight:700; color:${range2.net >= 0 ? 'var(--success)' : 'var(--danger)'};">${fmt(range2.net)}</div>
-          </div>
-        </div>
-        <div style="padding-top:12px; border-top:1px solid var(--border);">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:14px; color:var(--text-muted);">Change:</span>
-            <div style="text-align:right;">
-              <div style="font-size:18px; font-weight:700; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${netChange >= 0 ? '+' : ''}${fmt(netChange)}
-              </div>
-              <div style="font-size:13px; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${netChangePercent >= 0 ? '+' : ''}${netChangePercent.toFixed(1)}%
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Transaction Count Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px;">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <div style="font-size:14px; color:var(--text-muted);">Total Transactions:</div>
-          <div style="display:flex; align-items:center; gap:12px;">
-            <div>
-              <div style="font-size:11px; color:var(--text-muted);">Period 1</div>
-              <div style="font-size:18px; font-weight:700; color:var(--text);">${range1.transactionCount}</div>
-            </div>
-            <div style="color:var(--text-muted); font-size:14px;">→</div>
-            <div>
-              <div style="font-size:11px; color:var(--text-muted);">Period 2</div>
-              <div style="font-size:18px; font-weight:700; color:var(--text);">${range2.transactionCount}</div>
-            </div>
-            <div>
-              <div style="font-size:11px; color:var(--text-muted);">Change</div>
-              <div style="font-size:18px; font-weight:700; color:${range1.transactionCount - range2.transactionCount >= 0 ? 'var(--success)' : 'var(--danger)'};">
-                ${range1.transactionCount - range2.transactionCount >= 0 ? '+' : ''}${range1.transactionCount - range2.transactionCount}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      
-      <!-- Summary Card -->
-      <div style="background:var(--bg-secondary); border-radius:12px; padding:16px; border:2px solid var(--border);">
-        <div style="font-weight:700; font-size:16px; margin-bottom:12px; color:var(--text); display:flex; align-items:center; gap:8px;">
-          <span style="font-size:20px;">📊</span> Summary
-        </div>
-        <div style="font-size:15px; line-height:1.8; color:var(--text);">
-          <div style="margin-bottom:8px;">
-            <span style="font-size:18px;">${incomeChange >= 0 ? '✅' : '📉'}</span> 
-            <strong>Income ${incomeChange >= 0 ? 'increased' : 'decreased'}:</strong><br>
-            <span style="font-size:17px; font-weight:700; color:${incomeChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-              ${fmt(Math.abs(incomeChange))}
-            </span>
-            <span style="color:var(--text-muted);"> (${Math.abs(incomeChangePercent).toFixed(1)}%)</span>
-          </div>
-          <div>
-            <span style="font-size:18px;">${netChange >= 0 ? '✅' : '⚠️'}</span> 
-            <strong>Net profit ${netChange >= 0 ? 'improved' : 'declined'}:</strong><br>
-            <span style="font-size:17px; font-weight:700; color:${netChange >= 0 ? 'var(--success)' : 'var(--danger)'};">
-              ${fmt(Math.abs(netChange))}
-            </span>
-            <span style="color:var(--text-muted);"> (${Math.abs(netChangePercent).toFixed(1)}%)</span>
-          </div>
-        </div>
-      </div>
-      
-    </div>
-  `;
+  const { range1Start: s1, range1End: e1, range2Start: s2, range2End: e2 } = state;
+  if (!s1 || !e1 || !s2 || !e2 || s1 > e1 || s2 > e2) {
+    out.innerHTML = '<p style="color:var(--text-muted);padding:20px;text-align:center;">Pick a start and end date for both periods. Each start must come before its end.</p>';
+    return;
+  }
+  const books = await loadBooks();
+  const side  = (from, to) => ({ label: `${formatDateYear(from)} – ${formatDateYear(to)}`, from, to, ...bookTotals(books, from, to) });
+  out.innerHTML = compareReportHTML(side(s1, e1), side(s2, e2));
 }
 
 // ---- Annual Report ----
 async function runAnnualReport() {
-  const year = parseInt(document.getElementById('r-annual-year')?.value) || state.selectedYear;
-  const personalOnly = document.getElementById('r-annual-personal')?.checked || false;
-  
-  // Categories to exclude when "Personal Only" is checked
-  const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)', 'Employee Pay'];
-
-  let allTxns = await db.transactions.toArray();
-  const allSums = await db.dailySummary.toArray();
-  const allRentPmts = await db.rentPayments.toArray();
-
-  // Filter out employee categories if personal only
-  if (personalOnly) {
-    allTxns = allTxns.filter(t => !employeeCategories.includes(t.category));
-  }
-
-  let yearIncome=0, yearTips=0, yearExp=0, yearClients=0, yearRent=0;
-  const rows = [];
-
-  for (let m = 1; m <= 12; m++) {
-    const ms    = `${year}-${String(m).padStart(2,'0')}`;
-    const txns  = allTxns.filter(t => t.date?.startsWith(ms));
-    const inc   = txns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.serviceAmount||0),0);
-    const tips  = txns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.tipAmount||0),0);
-    const dExp  = txns.filter(t=>t.type==='EXPENSE' && !t.recurring).reduce((s,t)=>s+(t.amount||0),0);
-    const mExp  = txns.filter(t=>t.type==='EXPENSE' && t.recurring).reduce((s,t)=>s+(t.amount||0),0);
-    const rent  = allRentPmts.filter(p=>p.datePaid?.startsWith(ms)).reduce((s,p)=>s+(p.amount||0),0);
-    const cls   = allSums.filter(s=>s.date?.startsWith(ms)).reduce((s,d)=>s+(d.clientsSeen||0),0);
-    yearIncome  += inc;
-    yearTips    += tips;
-    yearExp     += dExp + mExp;
-    yearClients += cls;
-    yearRent    += rent;
-    rows.push({ m, inc, tips, rent, dExp, mExp, cls, net: inc+tips+rent-dExp-mExp });
-  }
-
-  const personalLabel = personalOnly ? '<div style="text-align:center;font-size:12px;color:var(--plum);margin-bottom:8px;font-weight:500;">✨ Personal Performance Only</div>' : '';
+  const year  = parseInt(document.getElementById('r-annual-year')?.value) || state.selectedYear;
+  const noEmp = document.getElementById('r-annual-personal')?.checked || false;
+  const books = await loadBooks();
+  const r     = bookTotals(books, `${year}-01-01`, `${year}-12-31`, noEmp);
+  const rows  = Array.from({ length: 12 }, (_, i) => ({ m: i + 1, ...bookTotals(books, ...monthRange(year, i + 1), noEmp) }));
 
   document.getElementById('report-output').innerHTML = `
-    ${personalLabel}
+    ${noEmp ? WITHOUT_EMPLOYEE_NOTE : ''}
     <div class="report-section-title">${year} Annual Summary</div>
     <div class="report-stat-grid">
-      <div class="report-stat"><div class="report-stat-label">Services</div><div class="report-stat-value green">${fmt(yearIncome)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Tips</div><div class="report-stat-value gold">${fmt(yearTips)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Booth Rent</div><div class="report-stat-value green">${fmt(yearRent)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(yearExp)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Net Profit</div><div class="report-stat-value plum">${fmt(yearIncome+yearTips+yearRent-yearExp)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${yearClients}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Total Income</div><div class="report-stat-value green">${fmt(r.income)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Expenses</div><div class="report-stat-value red">${fmt(r.exp)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Net Profit</div><div class="report-stat-value plum">${fmt(r.net)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Clients</div><div class="report-stat-value">${r.clients}</div></div>
+    </div>
+    <div class="report-white-card">
+      <div class="report-section-title">Where Income Came From</div>
+      ${[['Services', r.services], ['Tips', r.tips], ...(noEmp ? [] : [['Employee Sales', r.employee]]), ['Booth Rent', r.rent]].map(([k, v]) => `
+      <div class="report-row"><div class="report-row-label">${k}</div><div class="report-row-value income">+${fmt(v)}</div></div>`).join('')}
     </div>
     <div class="report-white-card">
       <div class="report-section-title">Monthly Breakdown</div>
-      ${rows.map(r=>`
+      ${rows.map(x=>`
         <div class="report-row">
           <div>
-            <div class="report-row-label">${monthName(r.m)}</div>
-            <div class="report-row-sub">${r.cls} clients${r.rent>0?` · rent +${fmt(r.rent)}`:''}</div>
+            <div class="report-row-label">${monthName(x.m)}</div>
+            <div class="report-row-sub">${x.clients} clients${x.rent>0?` · rent +${fmt(x.rent)}`:''}</div>
           </div>
           <div style="text-align:right">
-            <div class="report-row-value income">+${fmt(r.inc+r.tips+r.rent)}</div>
-            <div style="font-size:12px; color:var(--danger)">exp -${fmt(r.dExp+r.mExp)}</div>
-            <div style="font-size:12px; color:var(--plum); font-weight:600">net ${fmt(r.net)}</div>
+            <div class="report-row-value income">+${fmt(x.income)}</div>
+            <div style="font-size:12px; color:var(--danger)">exp -${fmt(x.exp)}</div>
+            <div style="font-size:12px; color:var(--plum); font-weight:600">net ${fmt(x.net)}</div>
           </div>
         </div>
       `).join('')}
@@ -6774,29 +6412,28 @@ async function runYOYReport() {
   const y2 = parseInt(document.getElementById('r-yoy-year2')?.value);
   if (!y1 || !y2) return;
 
-  async function yearTotals(year) {
-    const txns  = await db.transactions.toArray();
-    const yTxns = txns.filter(t => t.date?.startsWith(String(year)));
-    const mExps = await db.monthlyExpenses.toArray();
-    const yMExp = mExps.filter(e => e.year === year);
-    const inc   = yTxns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.serviceAmount||0),0);
-    const tips  = yTxns.filter(t=>t.type==='INCOME').reduce((s,t)=>s+(t.tipAmount||0),0);
-    const dExp  = yTxns.filter(t=>t.type==='EXPENSE').reduce((s,t)=>s+(t.amount||0),0);
-    const mExp  = yMExp.reduce((s,e)=>s+(e.amount||0),0);
-    const sums  = await db.dailySummary.toArray();
-    const cls   = sums.filter(s=>s.date?.startsWith(String(year))).reduce((s,d)=>s+(d.clientsSeen||0),0);
-    return { inc, tips, exp: dExp+mExp, net: inc+tips-dExp-mExp, cls };
-  }
+  // While a year is still running, the other year is counted to the same date
+  const books   = await loadBooks();
+  const today   = todayStr();
+  const curYear = parseInt(today.slice(0, 4));
+  const partial = (y1 === curYear) !== (y2 === curYear) && today.slice(5) !== '12-31';
+  const year    = y => bookTotals(books, `${y}-01-01`, partial && y !== curYear ? `${y}${today.slice(4)}` : `${y}-12-31`);
+  const a = year(y1), b = year(y2);
+  const none = [[y1, a], [y2, b]].filter(([, x]) => x.entries === 0 && x.rent === 0).map(([y]) => y);
 
-  const [a, b] = await Promise.all([yearTotals(y1), yearTotals(y2)]);
-
-  const diff = (v1, v2) => {
-    if (v1 === 0) return '';
-    const pct   = ((v2-v1)/Math.abs(v1)*100).toFixed(1);
-    const arrow = v2 >= v1 ? '▲' : '▼';
-    const color = v2 >= v1 ? 'green' : 'red';
-    return `<span style="color:var(--${color}); font-size:12px; margin-left:6px">${arrow} ${Math.abs(pct)}%</span>`;
+  const diff = (v1, v2, upIsGood = true) => {
+    const pct = none.length ? null : pctChange(v2, v1);
+    if (pct === null || pct === 0) return '';
+    const good = pct > 0 === upIsGood;
+    return `<span style="color:var(--${good ? 'success' : 'danger'}); font-size:12px; display:block;">${pct > 0 ? '▲' : '▼'} ${Math.abs(pct).toFixed(1)}%</span>`;
   };
+  const cell = (y, v) => none.includes(y) ? '—' : v;
+  const row  = (label, key, money = true, upIsGood = true, bold = false) => `
+        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; align-items:center; padding:10px 0; border-bottom:1px solid var(--border); font-size:14px;">
+          <span style="color:${bold ? 'var(--text)' : 'var(--text-muted)'}; font-size:12px; font-weight:${bold ? 700 : 600}; text-transform:uppercase; letter-spacing:.5px;">${label}</span>
+          <span style="text-align:center; font-weight:${bold ? 700 : 600};">${cell(y1, money ? fmt(a[key]) : a[key])}</span>
+          <span style="text-align:center; font-weight:${bold ? 700 : 600};">${cell(y2, money ? fmt(b[key]) : b[key])}${diff(a[key], b[key], upIsGood)}</span>
+        </div>`;
 
   document.getElementById('report-output').innerHTML = `
     <div class="report-white-card">
@@ -6804,20 +6441,17 @@ async function runYOYReport() {
       <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:8px; text-align:center; font-size:13px; color:var(--text-muted); font-weight:600; padding-bottom:8px; border-bottom:1px solid var(--border);">
         <span></span><span>${y1}</span><span>${y2}</span>
       </div>
-      ${[
-        ['Income',   fmt(a.inc),  fmt(b.inc),  diff(a.inc, b.inc)],
-        ['Tips',     fmt(a.tips), fmt(b.tips), diff(a.tips, b.tips)],
-        ['Expenses', fmt(a.exp),  fmt(b.exp),  diff(a.exp, b.exp)],
-        ['Net',      fmt(a.net),  fmt(b.net),  diff(a.net, b.net)],
-        ['Clients',  a.cls,       b.cls,       diff(a.cls, b.cls)],
-      ].map(([label, v1, v2, ch]) => `
-        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; align-items:center; padding:10px 0; border-bottom:1px solid var(--border); font-size:14px;">
-          <span style="color:var(--text-muted); font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.5px;">${label}</span>
-          <span style="text-align:center; font-weight:600;">${v1}</span>
-          <span style="text-align:center; font-weight:600;">${v2}${ch}</span>
-        </div>
-      `).join('')}
+      ${row('Services', 'services')}
+      ${row('Tips', 'tips')}
+      ${row('Employee', 'employee')}
+      ${row('Booth Rent', 'rent')}
+      ${row('Total Income', 'income', true, true, true)}
+      ${row('Expenses', 'exp', true, false)}
+      ${row('Net', 'net', true, true, true)}
+      ${row('Clients', 'clients', false)}
     </div>
+    ${none.length ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;">There are no ${none.join(' or ')} entries in this app, so there is nothing to compare. The Health tab has yearly expense totals for ${Object.keys(BH_RECORDED)[0]}–${Object.keys(BH_RECORDED).pop()}.</div>`
+      : partial ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;">${curYear} isn't over, so ${y1 === curYear ? y2 : y1} is counted through ${formatDateShort(`${y1 === curYear ? y2 : y1}${today.slice(4)}`)} to match.</div>` : ''}
   `;
 }
 
@@ -6827,87 +6461,51 @@ async function runCategoryReport() {
   const to   = document.getElementById('r-cat-to')?.value;
   if (!from || !to) return;
 
-  // Get daily transactions
-  const allTxns = await db.transactions.toArray();
-  const txns    = allTxns.filter(t => t.date >= from && t.date <= to);
-
-  // Get monthly expenses
-  const allMonthlyExp = await db.monthlyExpenses.toArray();
-  const monthlyExp = allMonthlyExp.filter(e => {
-    if (!e.month || !e.year) return false;
-    // Build a proper date string from the year + month fields
-    const monthDate = `${e.year}-${String(e.month).padStart(2,'0')}-01`;
-    return monthDate >= from && monthDate <= to;
-  });
-
+  const r = bookTotals(await loadBooks(), from, to);
   const incMap = {}, expMap = {};
-  
-  // Add income from daily transactions
-  txns.filter(t=>t.type==='INCOME').forEach(t => {
-    incMap[t.category] = (incMap[t.category]||0) + (t.serviceAmount||0) + (t.tipAmount||0);
+  r.txns.forEach(t => {
+    if (t.type === 'INCOME') {
+      const k = isEmployeeSale(t) ? 'Employee Sales' : (t.category || 'Other');
+      incMap[k] = (incMap[k]||0) + (t.serviceAmount||0) + (t.tipAmount||0);
+    } else if (t.type === 'EXPENSE') {
+      const k = t.category || 'Other';
+      expMap[k] = (expMap[k]||0) + (t.amount||0);
+    }
   });
-  
-  // Add expenses from daily transactions
-  txns.filter(t=>t.type==='EXPENSE').forEach(t => {
-    expMap[t.category] = (expMap[t.category]||0) + (t.amount||0);
-  });
-  
-  // Add monthly expenses
-  monthlyExp.forEach(e => {
-    expMap[e.category] = (expMap[e.category]||0) + (e.amount||0);
-  });
+  if (r.rent > 0) incMap['Booth Rent'] = (incMap['Booth Rent']||0) + r.rent;
 
   const sortDesc = obj => Object.entries(obj).sort((a,b)=>b[1]-a[1]);
-  const hasInc   = Object.keys(incMap).length > 0;
-  const hasExp   = Object.keys(expMap).length > 0;
+  const inc = sortDesc(incMap), exp = sortDesc(expMap);
+  const block = (title, list, total, canvas, cls, sign) => list.length === 0 ? '' : `
+    <div class="report-white-card">
+      <div class="report-section-title">${title}</div>
+      <div class="pie-chart-wrap">
+        <canvas id="${canvas}" width="260" height="260"></canvas>
+      </div>
+      ${list.map(([k,v])=>`
+        <div class="report-row">
+          <div class="report-row-label">${escapeHTML(k)}</div>
+          <div class="report-row-value ${cls}">${sign}${fmt(v)}</div>
+        </div>
+      `).join('')}
+      <div class="report-row" style="font-weight:700;border-top:2px solid var(--border);">
+        <div class="report-row-label" style="font-weight:700;">Total</div>
+        <div class="report-row-value ${cls}">${sign}${fmt(total)}</div>
+      </div>
+    </div>`;
 
   document.getElementById('report-output').innerHTML = `
-    <div style="font-size:13px; color:var(--text-muted); padding: 4px 0 12px;">${from} — ${to}</div>
-
-    ${hasInc ? `
-    <div class="report-white-card">
-      <div class="report-section-title">Income by Category</div>
-      <div class="pie-chart-wrap">
-        <canvas id="pie-income" width="260" height="260"></canvas>
-      </div>
-      ${sortDesc(incMap).map(([k,v])=>`
-        <div class="report-row">
-          <div class="report-row-label">${k}</div>
-          <div class="report-row-value income">+${fmt(v)}</div>
-        </div>
-      `).join('')}
-    </div>` : ''}
-
-    ${hasExp ? `
-    <div class="report-white-card">
-      <div class="report-section-title">Expenses by Category</div>
-      <div class="pie-chart-wrap">
-        <canvas id="pie-expense" width="260" height="260"></canvas>
-      </div>
-      ${sortDesc(expMap).map(([k,v])=>`
-        <div class="report-row">
-          <div class="report-row-label">${k}</div>
-          <div class="report-row-value expense">-${fmt(v)}</div>
-        </div>
-      `).join('')}
-    </div>` : ''}
-
-    ${!hasInc && !hasExp
+    <div style="font-size:13px; color:var(--text-muted); padding: 4px 0 12px;">${formatDateYear(from)} – ${formatDateYear(to)}. Income includes tips.</div>
+    ${block('Income by Category', inc, r.income, 'pie-income', 'income', '+')}
+    ${block('Expenses by Category', exp, r.exp, 'pie-expense', 'expense', '-')}
+    ${!inc.length && !exp.length
       ? '<p style="color:var(--text-muted);text-align:center;padding:30px 0;">No data for this date range.</p>'
       : ''}
   `;
 
   // Draw after innerHTML is set so canvas elements exist in DOM
-  if (hasInc) {
-      const incEntries = sortDesc(incMap);
-      drawPie('pie-income', incEntries.map(([k])=>k), incEntries.map(([,v])=>v));
-  } else {
-    }
-  if (hasExp) {
-      const expEntries = sortDesc(expMap);
-      drawPie('pie-expense', expEntries.map(([k])=>k), expEntries.map(([,v])=>v));
-  } else {
-    }
+  if (inc.length) drawPie('pie-income', inc.map(([k])=>k), inc.map(([,v])=>v));
+  if (exp.length) drawPie('pie-expense', exp.map(([k])=>k), exp.map(([,v])=>v));
 }
 
 // ----------------------------------------------------------------
@@ -6942,6 +6540,12 @@ const PIE_COLORS = [
  * @param {string} centerLabel  — small text shown below the canvas (optional)
  */
 function drawPie(canvasId, labels, values, centerLabel) {
+  // One colour per slice: past the last colour, group the smallest into one slice
+  if (values.length > PIE_COLORS.length) {
+    const keep = PIE_COLORS.length - 1;
+    labels = [...labels.slice(0, keep), 'Everything else'];
+    values = [...values.slice(0, keep), values.slice(keep).reduce((s, v) => s + v, 0)];
+  }
   
   // Check if Chart.js is loaded
   if (typeof Chart === 'undefined') {
@@ -7012,104 +6616,43 @@ async function runBoothRentReport() {
   const allRenters  = await db.renters.toArray();
   const allPayments = await db.rentPayments.toArray();
 
-  // Filter payments to selected year
-  const yearPayments = allPayments.filter(p => p.datePaid && p.datePaid.startsWith(String(year)));
-
-  // Build per-renter stats
+  // Balances go by the week rent was for. "Received" goes by the day the money came in.
   const renterStats = allRenters.map(r => {
-    const allPmtsForRenter = yearPayments.filter(p => p.renterId === r.id);
-    // Rent-free vacation weeks are fully excused — excluded from paid-week counts,
-    // on-time math, averages, streaks, and expected/outstanding totals.
-    const vacWeeks = new Set(allPmtsForRenter.filter(p => p.vacation).map(p => p.weekStart));
-    const pmts = allPmtsForRenter.filter(p => !p.vacation);
-    const vacationCount = vacWeeks.size;
-    const totalPaid = pmts.reduce((s, p) => s + (p.amount || 0), 0);
-    const onTime = pmts.filter(p => getRentStatus(p.weekStart, p.datePaid) === 'ontime').length;
-    const late   = pmts.filter(p => getRentStatus(p.weekStart, p.datePaid) === 'late').length;
-    const total  = pmts.length;
-    const onTimePct = total > 0 ? Math.round((onTime / total) * 100) : 0;
-
-    // Monthly breakdown
-    const months = {};
+    const L        = rentLedger(r, allPayments, year);
+    const received = allPayments.filter(p => p.renterId === r.id && !p.vacation && p.datePaid && p.datePaid.startsWith(String(year)));
+    const months   = {};
     for (let m = 1; m <= 12; m++) {
-      const ms = `${year}-${String(m).padStart(2, '0')}`;
-      const mPmts = pmts.filter(p => p.datePaid.startsWith(ms));
+      const ms   = `${year}-${String(m).padStart(2, '0')}`;
+      const pays = received.filter(p => p.datePaid.startsWith(ms));
+      const due  = L.weeks.filter(w => w.status !== 'vacation' && getWeekDue(w.ws).startsWith(ms));
       months[m] = {
-        paid: mPmts.reduce((s, p) => s + (p.amount || 0), 0),
-        count: mPmts.length,
-        onTime: mPmts.filter(p => getRentStatus(p.weekStart, p.datePaid) === 'ontime').length,
-        late: mPmts.filter(p => getRentStatus(p.weekStart, p.datePaid) === 'late').length,
+        paid: pays.reduce((s, p) => s + (p.amount || 0), 0), count: pays.length,
+        due: due.length, onTime: due.filter(w => w.status === 'ontime').length,
       };
     }
 
-    // Average days to pay (from week start Monday to datePaid)
-    let totalDays = 0;
-    pmts.forEach(p => {
-      const ws = new Date(p.weekStart + 'T12:00:00');
-      const pd = new Date(p.datePaid + 'T12:00:00');
-      totalDays += Math.round((pd - ws) / 86400000);
-    });
-    const avgDaysToPay = total > 0 ? (totalDays / total).toFixed(1) : '—';
+    // Average days from the start of the week to payment
+    const paidWeeks = L.weeks.filter(w => w.amount > 0 && w.payment && w.payment.datePaid);
+    const totalDays = paidWeeks.reduce((s, w) => s + Math.round((new Date(w.payment.datePaid + 'T12:00:00') - new Date(w.ws + 'T12:00:00')) / 86400000), 0);
 
-    // Longest on-time streak (vacation weeks already excluded, so a streak carries across them)
-    const sorted = [...pmts].sort((a, b) => a.weekStart.localeCompare(b.weekStart));
-    let maxStreak = 0, curStreak = 0, currentStreak = 0;
-    sorted.forEach((p, i) => {
-      if (getRentStatus(p.weekStart, p.datePaid) === 'ontime') {
-        curStreak++;
-        if (curStreak > maxStreak) maxStreak = curStreak;
-        if (i === sorted.length - 1) currentStreak = curStreak;
-      } else {
-        curStreak = 0;
-        if (i === sorted.length - 1) currentStreak = 0;
-      }
-    });
-
-    // Expected weeks: count rent weeks from Jan 1 (or renter start if later) to today (or Dec 31 if past year)
-    // A renter owes rent for every week where the Saturday due date falls in the range.
-    // If startDate is clearly wrong (after first payment), use the earlier date.
-    const firstPaymentDate = pmts.length > 0
-      ? pmts.reduce((earliest, p) => (!earliest || p.weekStart < earliest) ? p.weekStart : earliest, null)
-      : null;
-    const rStart = r.startDate || `${year}-01-01`;
-    // Use whichever is earlier: startDate or first payment week — covers renters added late to the app
-    const effectiveStart = firstPaymentDate && firstPaymentDate < rStart ? firstPaymentDate : rStart;
-    const rangeStart = effectiveStart > `${year}-01-01` ? effectiveStart : `${year}-01-01`;
-    const currentWS = getWeekStart(todayStr());
-    const lastCompletedWS = addDays(currentWS, -7);
-    // Last week whose Saturday due date falls in this year (a week that straddles
-    // New Year's belongs to the year it is due in, not both)
-    let lastYearWS = getWeekStart(`${year}-12-31`);
-    if (getWeekDue(lastYearWS) > `${year}-12-31`) lastYearWS = addDays(lastYearWS, -7);
-    let rangeEnd = lastYearWS < lastCompletedWS ? lastYearWS : lastCompletedWS;
-    // Former renters stop owing after their end date (or, if none is set, their last paid week)
-    const lastPaidWS = pmts.reduce((max, p) => p.weekStart > max ? p.weekStart : max, '');
-    const finalWS = r.endDate ? getWeekStart(r.endDate) : (r.status === 'active' ? null : lastPaidWS);
-    if (finalWS !== null && finalWS < rangeEnd) rangeEnd = finalWS;
-    let expectedWeeks = 0;
-    let cursor = getWeekStart(rangeStart);
-    while (cursor <= rangeEnd) {
-      if (!vacWeeks.has(cursor)) expectedWeeks++;
-      cursor = addDays(cursor, 7);
+    // On-time weeks in a row, up to now. Rent-free weeks don't break it.
+    let currentStreak = 0;
+    for (const w of L.weeks.slice().reverse()) {
+      if (w.status === 'vacation') continue;
+      if (w.status !== 'ontime') break;
+      currentStreak++;
     }
-    const expectedAmt = (() => {
-      let total = 0;
-      let cursor = getWeekStart(rangeStart);
-      while (cursor <= rangeEnd) {
-        if (!vacWeeks.has(cursor)) total += getRateForWeek(r, cursor);
-        cursor = addDays(cursor, 7);
-      }
-      return total;
-    })();
-    const outstanding = Math.max(0, expectedAmt - totalPaid);
-    const overpaid = Math.max(0, totalPaid - expectedAmt);
+
+    const before = rentLedger(r, allPayments, year, true).balance; // still owed from earlier years
 
     return {
       id: r.id, name: r.name, booth: r.booth, rate: getCurrentRate(r),
       status: isCurrentRenter(r) ? 'active' : 'inactive', startDate: r.startDate, endDate: r.endDate,
-      totalPaid, onTime, late, total, onTimePct, months, vacations: vacationCount,
-      avgDaysToPay, maxStreak, currentStreak,
-      expectedWeeks, expectedAmt, outstanding, overpaid,
+      totalPaid: L.paid, received: received.reduce((s, p) => s + (p.amount || 0), 0), payments: received.length,
+      onTime: L.ontime, late: L.late, short: L.short, unpaid: L.unpaid, total: L.due, onTimePct: L.onTimePct,
+      months, vacations: L.vacation, before, ahead: L.ahead,
+      avgDaysToPay: paidWeeks.length ? (totalDays / paidWeeks.length).toFixed(1) : '—', currentStreak,
+      expectedAmt: L.expected, outstanding: L.owes, overpaid: L.overpaid,
     };
   });
 
@@ -7120,6 +6663,8 @@ async function runBoothRentReport() {
   const grandOnTime   = renterStats.reduce((s, r) => s + r.onTime, 0);
   const grandLate     = renterStats.reduce((s, r) => s + r.late, 0);
   const grandTotal    = renterStats.reduce((s, r) => s + r.total, 0);
+  const grandReceived = renterStats.reduce((s, r) => s + r.received, 0);
+  const grandMissed   = renterStats.reduce((s, r) => s + r.unpaid + r.short, 0);
   const grandOnTimePct = grandTotal > 0 ? Math.round((grandOnTime / grandTotal) * 100) : 0;
 
   // Month short names for table headers
@@ -7128,7 +6673,7 @@ async function runBoothRentReport() {
   // Determine which months have data (for compact table)
   const activeMo = [];
   for (let m = 1; m <= 12; m++) {
-    if (renterStats.some(r => r.months[m].count > 0)) activeMo.push(m);
+    if (renterStats.some(r => r.months[m].count > 0 || r.months[m].due > 0)) activeMo.push(m);
   }
   if (activeMo.length === 0) activeMo.push(new Date().getMonth() + 1);
 
@@ -7137,26 +6682,30 @@ async function runBoothRentReport() {
     <div class="report-section-title">${year} Booth Rent Summary</div>
 
     <div class="report-stat-grid">
-      <div class="report-stat"><div class="report-stat-label">Expected YTD</div><div class="report-stat-value">${fmt(grandExpected)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Collected</div><div class="report-stat-value green">${fmt(grandPaid)}</div></div>
-      <div class="report-stat"><div class="report-stat-label">${grandOutstanding > 0 ? 'Outstanding' : 'All Collected'}</div><div class="report-stat-value ${grandOutstanding > 0 ? 'red' : 'green'}">${grandOutstanding > 0 ? fmt(grandOutstanding) : '✓'}</div></div>
-      <div class="report-stat"><div class="report-stat-label">On Time</div><div class="report-stat-value green">${grandOnTime} of ${grandTotal}</div></div>
-      <div class="report-stat"><div class="report-stat-label">Late</div><div class="report-stat-value ${grandLate > 0 ? 'red' : 'green'}">${grandLate}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Rent Due</div><div class="report-stat-value">${fmt(grandExpected)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Paid Toward It</div><div class="report-stat-value green">${fmt(grandPaid)}</div></div>
+      <div class="report-stat"><div class="report-stat-label">${grandOutstanding > 0 ? 'Still Owed' : 'All Collected'}</div><div class="report-stat-value ${grandOutstanding > 0 ? 'red' : 'green'}">${grandOutstanding > 0 ? fmt(grandOutstanding) : '✓'}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Weeks On Time</div><div class="report-stat-value green">${grandOnTime} of ${grandTotal}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Paid Late</div><div class="report-stat-value ${grandLate > 0 ? 'red' : 'green'}">${grandLate}</div></div>
+      <div class="report-stat"><div class="report-stat-label">Unpaid or Short</div><div class="report-stat-value ${grandMissed > 0 ? 'red' : 'green'}">${grandMissed}</div></div>
       <div class="report-stat"><div class="report-stat-label">On-Time Rate</div><div class="report-stat-value ${grandOnTimePct >= 90 ? 'green' : grandOnTimePct >= 75 ? 'gold' : 'red'}">${grandOnTimePct}%</div></div>
     </div>
+    <div style="font-size:11px;color:var(--text-muted);line-height:1.5;margin:8px 0 12px;">Counts finished weeks only, so the current week isn't owed yet. Rent received in ${year}, by payment date: <strong>${fmt(grandReceived)}</strong>. That is the figure the income reports use.</div>
 
-    ${renterStats.filter(r => r.total > 0 || r.status === 'active').map(r => `
+    ${renterStats.filter(r => r.total > 0 || r.received > 0 || r.status === 'active').map(r => `
       <div class="report-white-card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <div>
-            <div class="report-section-title" style="margin-bottom:2px;">${r.name}${r.booth ? ` <span style="font-weight:400;color:var(--text-muted);font-size:12px;">Booth ${r.booth}</span>` : ''}</div>
+            <div class="report-section-title" style="margin-bottom:2px;">${escapeHTML(r.name)}${r.booth ? ` <span style="font-weight:400;color:var(--text-muted);font-size:12px;">Booth ${r.booth}</span>` : ''}</div>
             <div style="font-size:12px;color:var(--text-muted);">${fmt(r.rate)}/week · ${r.status === 'active' ? '🟢 Active' : '⚪ Former'}${r.startDate ? ` · Since ${formatDateDisplay(r.startDate)}` : ''}${r.endDate ? ` · Ended ${formatDateDisplay(r.endDate)}` : ''}</div>
           </div>
           <div style="text-align:right;">
             <div style="font-size:20px;font-weight:700;color:var(--success);">${fmt(r.totalPaid)}</div>
-            <div style="font-size:11px;color:var(--text-muted);">of ${fmt(r.expectedAmt)} expected</div>
+            <div style="font-size:11px;color:var(--text-muted);">of ${fmt(r.expectedAmt)} due</div>
             ${r.outstanding > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--danger);">Outstanding: ${fmt(r.outstanding)}</div>` : ''}
-            ${r.overpaid > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--success);">Ahead: +${fmt(r.overpaid)}</div>` : ''}
+            ${r.overpaid > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--success);">Paid extra: +${fmt(r.overpaid)}</div>` : ''}
+            ${r.ahead > 0 ? `<div style="font-size:11px;color:var(--text-muted);">+ ${fmt(r.ahead)} for later weeks</div>` : ''}
+            ${Math.abs(r.before) >= 0.01 ? `<div style="font-size:12px;font-weight:600;color:${r.before > 0 ? 'var(--danger)' : 'var(--success)'};">${r.before > 0 ? `Also owes ${fmt(r.before)}` : `Paid ${fmt(-r.before)} extra`} from before ${year}</div>` : ''}
           </div>
         </div>
 
@@ -7164,12 +6713,17 @@ async function runBoothRentReport() {
           <div style="flex:1;min-width:70px;background:var(--bg-input);border-radius:8px;padding:8px;text-align:center;">
             <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;">On-Time</div>
             <div style="font-size:16px;font-weight:700;color:${r.onTimePct >= 90 ? 'var(--success)' : r.onTimePct >= 75 ? 'var(--gold)' : 'var(--danger)'};">${r.onTimePct}%</div>
-            <div style="font-size:10px;color:var(--text-muted);">${r.onTime} of ${r.total}</div>
+            <div style="font-size:10px;color:var(--text-muted);">${r.onTime} of ${r.total} wks</div>
           </div>
           <div style="flex:1;min-width:70px;background:var(--bg-input);border-radius:8px;padding:8px;text-align:center;">
             <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;">Late</div>
             <div style="font-size:16px;font-weight:700;color:${r.late > 0 ? 'var(--danger)' : 'var(--success)'};">${r.late}</div>
-            <div style="font-size:10px;color:var(--text-muted);">payment${r.late !== 1 ? 's' : ''}</div>
+            <div style="font-size:10px;color:var(--text-muted);">week${r.late !== 1 ? 's' : ''}</div>
+          </div>
+          <div style="flex:1;min-width:70px;background:var(--bg-input);border-radius:8px;padding:8px;text-align:center;">
+            <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;">Unpaid</div>
+            <div style="font-size:16px;font-weight:700;color:${r.unpaid + r.short > 0 ? 'var(--danger)' : 'var(--success)'};">${r.unpaid + r.short}</div>
+            <div style="font-size:10px;color:var(--text-muted);">${r.short > 0 ? `incl. ${r.short} short` : `week${r.unpaid !== 1 ? 's' : ''}`}</div>
           </div>
           <div style="flex:1;min-width:70px;background:var(--bg-input);border-radius:8px;padding:8px;text-align:center;">
             <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;">Avg Days</div>
@@ -7199,27 +6753,27 @@ async function runBoothRentReport() {
             </thead>
             <tbody>
               <tr>
-                <td style="padding:6px 4px;font-weight:500;">Paid</td>
+                <td style="padding:6px 4px;font-weight:500;">Received</td>
                 ${activeMo.map(m => {
                   const md = r.months[m];
                   return `<td style="text-align:center;padding:6px 4px;color:${md.paid > 0 ? 'var(--success)' : 'var(--text-muted)'};">${md.paid > 0 ? fmt(md.paid) : '—'}</td>`;
                 }).join('')}
-                <td style="text-align:right;padding:6px 4px;font-weight:700;color:var(--success);">${fmt(r.totalPaid)}</td>
+                <td style="text-align:right;padding:6px 4px;font-weight:700;color:var(--success);">${fmt(r.received)}</td>
               </tr>
               <tr style="border-top:1px solid var(--bg-input);">
-                <td style="padding:6px 4px;font-weight:500;">Weeks</td>
+                <td style="padding:6px 4px;font-weight:500;">Payments</td>
                 ${activeMo.map(m => {
                   const md = r.months[m];
                   return `<td style="text-align:center;padding:6px 4px;">${md.count > 0 ? md.count : '—'}</td>`;
                 }).join('')}
-                <td style="text-align:right;padding:6px 4px;font-weight:700;">${r.total}</td>
+                <td style="text-align:right;padding:6px 4px;font-weight:700;">${r.payments}</td>
               </tr>
               <tr style="border-top:1px solid var(--bg-input);">
                 <td style="padding:6px 4px;font-weight:500;">On Time</td>
                 ${activeMo.map(m => {
                   const md = r.months[m];
-                  if (md.count === 0) return '<td style="text-align:center;padding:6px 4px;color:var(--text-muted);">—</td>';
-                  const pct = Math.round((md.onTime / md.count) * 100);
+                  if (md.due === 0) return '<td style="text-align:center;padding:6px 4px;color:var(--text-muted);">—</td>';
+                  const pct = Math.round((md.onTime / md.due) * 100);
                   return `<td style="text-align:center;padding:6px 4px;color:${pct >= 90 ? 'var(--success)' : pct >= 75 ? 'var(--gold)' : 'var(--danger)'};">${pct}%</td>`;
                 }).join('')}
                 <td style="text-align:right;padding:6px 4px;font-weight:700;color:${r.onTimePct >= 90 ? 'var(--success)' : 'var(--danger)'};">${r.onTimePct}%</td>
@@ -7230,7 +6784,7 @@ async function runBoothRentReport() {
       </div>
     `).join('')}
 
-    ${renterStats.filter(r => r.total > 0 || r.status === 'active').length === 0 ? `
+    ${renterStats.filter(r => r.total > 0 || r.received > 0 || r.status === 'active').length === 0 ? `
       <p style="color:var(--text-muted);text-align:center;padding:30px 0;">No booth rent data for ${year}.</p>
     ` : ''}
   `;
@@ -7253,12 +6807,12 @@ async function runPnlReport() {
     case 'q2': pStart=`${year}-04-01`; pEnd=`${year}-06-30`; pLabel=`Q2 ${year}`; break;
     case 'q3': pStart=`${year}-07-01`; pEnd=`${year}-09-30`; pLabel=`Q3 ${year}`; break;
     case 'q4': pStart=`${year}-10-01`; pEnd=`${year}-12-31`; pLabel=`Q4 ${year}`; break;
-    case 'ytd': pStart=`${year}-01-01`; pEnd=todayStr(); pLabel=`YTD ${year}`; break;
+    case 'ytd': pStart=`${year}-01-01`; pEnd=`${year}-12-31`; pLabel=`${year}`; break;
     case 'range': {
       pStart = document.getElementById('r-pnl-from')?.value;
       pEnd   = document.getElementById('r-pnl-to')?.value;
       if (!pStart || !pEnd) { el.innerHTML='<p style="color:var(--text-muted);padding:20px;">Select a date range above.</p>'; return; }
-      pLabel = `${pStart} — ${pEnd}`;
+      pLabel = `${formatDateYear(pStart)} – ${formatDateYear(pEnd)}`;
       break;
     }
     default: {
@@ -7267,61 +6821,41 @@ async function runPnlReport() {
     }
   }
   const showYtd = period !== 'ytd';
-  const ytdEnd  = todayStr();
+  // Second column: the whole year the period falls in, matching the Annual report
+  const yearCol = period === 'range' ? parseInt(pEnd.slice(0, 4)) : year;
+  const yearHead = yearCol === new Date().getFullYear() ? `${yearCol} so far` : `${yearCol}`;
   const cols = showYtd ? 5 : 3;
 
-  const [allTxns, allRentPmts] = await Promise.all([
-    db.transactions.toArray(),
-    db.rentPayments.toArray()
-  ]);
+  const books = await loadBooks();
+  const P = bookTotals(books, pStart, pEnd);
+  const Y = bookTotals(books, `${yearCol}-01-01`, `${yearCol}-12-31`);
 
   const directCats = state.directCostCategories || [];
   const isDirect = cat => directCats.includes(cat);
 
-  const periodTxns = allTxns.filter(t => t.date >= pStart && t.date <= pEnd);
-  const ytdTxns    = allTxns.filter(t => t.date >= `${year}-01-01` && t.date <= ytdEnd);
-
-  const mExpInRange = (s, e) => allTxns.filter(t => t.type === 'EXPENSE' && t.recurring && t.date >= s && t.date <= e);
-  const periodMExp = mExpInRange(pStart, pEnd);
-  const ytdMExp    = mExpInRange(`${year}-01-01`, ytdEnd);
-
   // Revenue
   const revenueLines = {};
   const addRev = (txns, col) => txns.filter(t => t.type === 'INCOME').forEach(t => {
-    const key = t.category || 'Other';
+    const key = isEmployeeSale(t) ? 'Employee Sales' : (t.category || 'Other');
     if (!revenueLines[key]) revenueLines[key] = { p: 0, ytd: 0 };
     revenueLines[key][col] += (t.serviceAmount || 0);
   });
-  addRev(periodTxns, 'p'); addRev(ytdTxns, 'ytd');
+  addRev(P.txns, 'p'); addRev(Y.txns, 'ytd');
 
-  const pTips   = periodTxns.filter(t => t.type==='INCOME').reduce((s,t) => s+(t.tipAmount||0), 0);
-  const ytdTips = ytdTxns.filter(t => t.type==='INCOME').reduce((s,t) => s+(t.tipAmount||0), 0);
-  const pRent   = allRentPmts.filter(p => p.datePaid >= pStart && p.datePaid <= pEnd).reduce((s,p) => s+(p.amount||0), 0);
-  const ytdRent = allRentPmts.filter(p => p.datePaid >= `${year}-01-01` && p.datePaid <= ytdEnd).reduce((s,p) => s+(p.amount||0), 0);
-
-  const pServiceTotal   = Object.values(revenueLines).reduce((s,r) => s+r.p, 0);
-  const ytdServiceTotal = Object.values(revenueLines).reduce((s,r) => s+r.ytd, 0);
-  const pGross   = pServiceTotal + pTips + pRent;
-  const ytdGross = ytdServiceTotal + ytdTips + ytdRent;
+  const pTips = P.tips, ytdTips = Y.tips, pRent = P.rent, ytdRent = Y.rent;
+  const pServiceTotal = P.services + P.employee;
+  const pGross = P.income, ytdGross = Y.income;
 
   // Expenses
   const directLines = {}, overheadLines = {};
-  const addExp = (txns, mexp, col) => {
-    txns.filter(t => t.type === 'EXPENSE').forEach(t => {
-      const cat = t.category || 'Other';
-      const b = isDirect(cat) ? directLines : overheadLines;
-      if (!b[cat]) b[cat] = { p: 0, ytd: 0 };
-      b[cat][col] += (t.amount || 0);
-    });
-    mexp.forEach(e => {
-      const cat = e.category || 'Other';
-      const b = isDirect(cat) ? directLines : overheadLines;
-      if (!b[cat]) b[cat] = { p: 0, ytd: 0 };
-      b[cat][col] += (e.amount || 0);
-    });
-  };
-  addExp(periodTxns, [], 'p');
-  addExp(ytdTxns,   [], 'ytd');
+  const addExp = (txns, col) => txns.filter(t => t.type === 'EXPENSE').forEach(t => {
+    const cat = t.category || 'Other';
+    const b = isDirect(cat) ? directLines : overheadLines;
+    if (!b[cat]) b[cat] = { p: 0, ytd: 0 };
+    b[cat][col] += (t.amount || 0);
+  });
+  addExp(P.txns, 'p');
+  addExp(Y.txns, 'ytd');
 
   const pDirect   = Object.values(directLines).reduce((s,r) => s+r.p, 0);
   const ytdDirect = Object.values(directLines).reduce((s,r) => s+r.ytd, 0);
@@ -7339,7 +6873,7 @@ async function runPnlReport() {
 
   const row = (label, pVal, yVal) => `
     <tr style="border-bottom:1px solid var(--border-light);">
-      <td style="padding:6px 0;font-size:13px;padding-left:12px;">${label}</td>
+      <td style="padding:6px 0;font-size:13px;padding-left:12px;">${escapeHTML(label)}</td>
       <td style="padding:6px 4px;text-align:right;font-size:13px;">${fmt(pVal)}</td>
       <td style="padding:6px 4px;text-align:right;font-size:11px;color:var(--text-muted);">${pctOf(pVal,pGross)}</td>
       ${ytdCells(yVal, ytdGross)}
@@ -7368,7 +6902,7 @@ async function runPnlReport() {
           <th style="text-align:left;padding:8px 0;font-size:12px;color:var(--text-muted);font-weight:600;"></th>
           <th style="text-align:right;padding:8px 4px;font-size:12px;color:var(--text-muted);font-weight:600;">${pLabel}</th>
           <th style="text-align:right;padding:8px 4px;font-size:11px;color:var(--text-muted);font-weight:600;">%</th>
-          ${showYtd ? `<th style="text-align:right;padding:8px 4px;font-size:12px;color:var(--text-muted);font-weight:600;">YTD</th><th style="text-align:right;padding:8px 4px;font-size:11px;color:var(--text-muted);font-weight:600;">%</th>` : ''}
+          ${showYtd ? `<th style="text-align:right;padding:8px 4px;font-size:12px;color:var(--text-muted);font-weight:600;">${yearHead}</th><th style="text-align:right;padding:8px 4px;font-size:11px;color:var(--text-muted);font-weight:600;">%</th>` : ''}
         </tr>
       </thead>
       <tbody>
@@ -7413,7 +6947,7 @@ async function runPnlReport() {
           <div style="font-size:18px;font-weight:700;color:${pNet>=0?'var(--success)':'var(--danger)'};">${pctOf(pNet,pGross)}</div>
         </div>
         <div>
-          <div style="font-size:11px;color:var(--text-muted);">Services Revenue</div>
+          <div style="font-size:11px;color:var(--text-muted);">Services, Sales & Tips</div>
           <div style="font-size:18px;font-weight:700;color:var(--plum);">${pctOf(pServiceTotal+pTips,pGross)}</div>
         </div>
         <div>
@@ -7434,46 +6968,34 @@ async function exportCSV() {
   const to   = document.getElementById('r-exp-to')?.value;
   if (!from || !to) { alert('Please select a date range.'); return; }
 
-  const allTxns = await db.transactions.toArray();
-  const txns    = allTxns.filter(t => t.date >= from && t.date <= to);
-  const mExps   = await db.monthlyExpenses.toArray();
-
-  let csv = 'Date,Type,Category,Service Amount,Tip Amount,Tip Method,Payment Method,Notes\n';
-
-  txns.forEach(t => {
-    const row = [
-      t.date,
-      t.type,
-      t.category || '',
-      t.type === 'INCOME' ? (t.serviceAmount || 0) : (t.amount || 0),
-      t.type === 'INCOME' ? (t.tipAmount || 0) : '',
-      t.type === 'INCOME' ? (t.tipMethod  || '') : '',
-      t.paymentMethod || '',
-      (t.notes || '').replace(/,/g, ';'),
-    ];
-    csv += row.join(',') + '\n';
-  });
-
-  csv += '\n\nMonthly Expenses:\nYear,Month,Category,Amount,Notes\n';
-  mExps.filter(e => {
-    const d = `${e.year}-${String(e.month).padStart(2,'0')}-01`;
-    return d >= from && d <= to;
-  }).forEach(e => {
-    csv += `${e.year},${monthName(e.month)},${e.category},${e.amount},"${e.notes||''}"\n`;
-  });
-
-  const renters   = await db.renters.toArray();
-  const renterMap = {};
-  renters.forEach(r => { renterMap[r.id] = r.name; });
-  const rentPmts = await db.rentPayments.toArray();
-  const filteredRent = rentPmts.filter(p => p.datePaid >= from && p.datePaid <= to);
-  if (filteredRent.length > 0) {
-    csv += '\n\nBooth Rent Payments:\nDate Paid,Renter,Week Of,Amount,Method,Notes\n';
-    filteredRent.forEach(p => {
-      csv += `${p.datePaid},"${renterMap[p.renterId] || 'Unknown'}",${p.weekStart},${p.amount},${p.paymentMethod || ''},"${p.notes || ''}"\n`;
+  const books = await loadBooks();
+  const cell  = v => {
+    const s = String(v ?? '');
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [['Date','Type','Category','Amount','Tip Amount','Tip Method','Payment Method','Client','Employee','Notes']];
+  books.txns.filter(t => t.date >= from && t.date <= to)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .forEach(t => {
+      const inc = t.type === 'INCOME';
+      lines.push([t.date, t.type, t.category || '', inc ? (t.serviceAmount || 0) : (t.amount || 0),
+        inc ? (t.tipAmount || 0) : '', inc ? (t.tipMethod || '') : '', t.paymentMethod || '',
+        t.clientName || '', t.employee || '', t.notes || '']);
     });
+
+  const names = {};
+  books.renters.forEach(r => { names[r.id] = r.name; });
+  const rent = books.rent.filter(p => p.datePaid >= from && p.datePaid <= to).sort((a, b) => a.datePaid.localeCompare(b.datePaid));
+  if (rent.length > 0) {
+    lines.push([], ['Booth Rent Payments'], ['Date Paid','Renter','Week Of','Amount','Method','Notes']);
+    rent.forEach(p => lines.push([p.datePaid, names[p.renterId] || 'Unknown', p.weekStart, p.amount || 0, p.paymentMethod || '', p.vacation ? `Rent-free week. ${p.notes || ''}`.trim() : (p.notes || '')]));
   }
 
+  const r = bookTotals(books, from, to);
+  lines.push([], ['Totals'], ['Services', r.services.toFixed(2)], ['Tips', r.tips.toFixed(2)], ['Employee Sales', r.employee.toFixed(2)],
+    ['Booth Rent', r.rent.toFixed(2)], ['Total Income', r.income.toFixed(2)], ['Expenses', r.exp.toFixed(2)], ['Net', r.net.toFixed(2)]);
+
+  const csv  = lines.map(l => l.map(cell).join(',')).join('\n') + '\n';
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url  = URL.createObjectURL(blob);
   const a    = document.createElement('a');
@@ -7993,7 +7515,10 @@ async function renderRentersView() {
   const payments = await db.rentPayments.where('weekStart').equals(ws).toArray();
 
   const payMap = {};
-  payments.forEach(p => { payMap[p.renterId] = p; });
+  payments.forEach(p => {
+    const prev = payMap[p.renterId]; // two payments for one week add up
+    payMap[p.renterId] = prev ? { ...p, amount: (prev.amount || 0) + (p.amount || 0), vacation: prev.vacation || p.vacation } : p;
+  });
 
   // Whoever was renting that week, plus anyone who paid for it
   const renters = everyone.filter(r => rentedInWeek(r, ws) || payMap[r.id]);
@@ -8005,7 +7530,10 @@ async function renderRentersView() {
     return s + (p && p.vacation ? 0 : getRateForWeek(r, state.rentersWeekStart));
   }, 0);
   const collectedTotal = payments.reduce((s, p) => s + (p.amount || 0), 0);
-  const outstanding    = expectedTotal - collectedTotal;
+  const outstanding    = renters.reduce((s, r) => {
+    const p = payMap[r.id];
+    return s + (p && p.vacation ? 0 : Math.max(0, getRateForWeek(r, ws) - (p ? p.amount || 0 : 0)));
+  }, 0);
 
   const isCurrentWeek = ws === getWeekStart(todayStr());
 
@@ -8068,6 +7596,7 @@ async function renderRentersView() {
             </div>
             <div class="renter-amount">
               <div style="font-weight:700;color:${isVac ? 'var(--plum)' : p ? 'var(--success)' : 'var(--text-muted)'}">${isVac ? 'Free' : p ? fmt(p.amount) : fmt(getRateForWeek(r, state.rentersWeekStart))}</div>
+              ${p && !isVac && p.amount < getRateForWeek(r, ws) - 0.01 ? `<div style="font-size:10px;color:var(--danger);">short ${fmt(getRateForWeek(r, ws) - p.amount)}</div>` : ''}
               ${!p ? `<button class="renter-pay-btn" onclick="event.stopPropagation();openLogPaymentModal('${r.id}')">Log Payment</button>`
                    : `<button class="renter-pay-btn" style="background:var(--bg-card);color:var(--text-muted);font-size:10px;padding:2px 8px;" onclick="event.stopPropagation();openEditRentPayment('${p.id}','${r.id}')">Edit</button>`}
             </div>
@@ -8532,56 +8061,32 @@ function openRenterDetail(renterId, histYear) {
   db.renters.get(renterId).then(async r => {
     if (!r) return;
 
-    const payments = await db.rentPayments.where('renterId').equals(renterId).toArray();
-    const payByWeek = {};
-    payments.forEach(p => { payByWeek[p.weekStart] = p; });
-
+    const allPayments = await db.rentPayments.toArray();
     ensureRateHistory(r);
-    const curRate = getCurrentRate(r);
+    const curRate      = getCurrentRate(r);
+    const current      = isCurrentRenter(r);
+    const thisWeek     = getWeekStart(todayStr());
+    const dueYear      = ws => parseInt(getWeekDue(ws).slice(0, 4));
+    const curYear      = Math.max(new Date().getFullYear(), dueYear(thisWeek));
+    const selectedYear = histYear || new Date().getFullYear();
 
-    const today = new Date();
-    const curYear = today.getFullYear();
-    const startYear = r.startDate ? parseInt(r.startDate.substring(0, 4)) : curYear;
-    const selectedYear = histYear || curYear;
+    // Same weeks and balance as the Booth Rent report
+    const L = rentLedger(r, allPayments, selectedYear);
+    const startYear = Math.min(curYear, dueYear(L.from));
+    const totalExpected = L.expected, totalPaid = L.paid, outstanding = L.owes;
+    const missedCount = L.unpaid, vacationCount = L.vacation, onTimeRate = L.onTimePct;
+    const before = rentLedger(r, allPayments, selectedYear, true).balance;
 
-    // Generate all weeks in range
-    const yearStart   = new Date(`${selectedYear}-01-01T12:00:00`);
-    const yearEnd     = new Date(`${selectedYear}-12-31T23:59:59`);
-    const renterStart = new Date((r.startDate || `${selectedYear}-01-01`) + 'T12:00:00');
-    const rangeStart  = renterStart > yearStart ? renterStart : yearStart;
-    let rangeEnd      = today < yearEnd ? today : yearEnd;
-    const current     = isCurrentRenter(r);
-    const lastPaidWS  = payments.reduce((max, p) => !p.vacation && p.weekStart > max ? p.weekStart : max, '');
-    const finalDay    = r.endDate || (r.status === 'active' ? null : lastPaidWS || r.startDate);
-    if (finalDay && new Date(finalDay + 'T23:59:59') < rangeEnd) rangeEnd = new Date(finalDay + 'T23:59:59');
-
-    const weeks = [];
-    let d = new Date(rangeStart);
-    const dow = d.getDay();
-    d.setDate(d.getDate() + (dow === 0 ? 1 : dow === 1 ? 0 : 8 - dow));
-    while (d <= rangeEnd) {
-      weeks.push(d.toISOString().split('T')[0]);
-      d = new Date(d);
-      d.setDate(d.getDate() + 7);
-    }
-    weeks.reverse();
-
-    // Stats
-    let totalExpected = 0, totalPaid = 0, onTimeCount = 0, lateCount = 0, missedCount = 0, vacationCount = 0;
-    weeks.forEach(ws => {
-      const p = payByWeek[ws];
-      // Rent-free vacation weeks are fully excused: no expected rent, no on-time impact.
-      if (p && p.vacation) { vacationCount++; return; }
-      const rate = getRateForWeek(r, ws);
-      totalExpected += rate;
-      if (p) {
-        totalPaid += p.amount;
-        getRentStatus(ws, p.datePaid) === 'ontime' ? onTimeCount++ : lateCount++;
-      } else { missedCount++; }
+    // Finished weeks, plus this week and any later week already paid (not counted yet)
+    const byWeek = {};
+    L.weeks.forEach(w => { byWeek[w.ws] = w; });
+    const later = new Set(allPayments.filter(p => p.renterId === r.id && p.weekStart >= thisWeek && dueYear(p.weekStart) === selectedYear).map(p => p.weekStart));
+    if (dueYear(thisWeek) === selectedYear && rentedInWeek(r, thisWeek)) later.add(thisWeek);
+    later.forEach(ws => {
+      const pays = allPayments.filter(p => p.renterId === r.id && p.weekStart === ws);
+      byWeek[ws] = { ws, rate: getRateForWeek(r, ws), amount: pays.reduce((s, p) => s + (p.amount || 0), 0), payment: pays[pays.length - 1] || null, count: pays.length, notYet: true };
     });
-    const outstanding = Math.max(0, totalExpected - totalPaid);
-    const paidWeeks   = onTimeCount + lateCount;
-    const onTimeRate  = paidWeeks > 0 ? Math.round((onTimeCount / paidWeeks) * 100) : 0;
+    const weeks = Object.keys(byWeek).sort().reverse();
 
     // Year filter tabs
     const yearTabs = [];
@@ -8593,7 +8098,8 @@ function openRenterDetail(renterId, histYear) {
     // Week rows
     const rows = weeks.map(ws => {
       const rate = getRateForWeek(r, ws);
-      const p    = payByWeek[ws];
+      const w    = byWeek[ws];
+      const p    = w.payment;
       if (p && p.vacation) {
         return `<div class="renter-history-row" onclick="openEditRentPayment('${p.id}','${renterId}')" style="cursor:pointer;">
           <span style="font-size:16px;">🌴</span>
@@ -8609,13 +8115,13 @@ function openRenterDetail(renterId, histYear) {
         </div>`;
       }
       if (p) {
-        const status   = getRentStatus(ws, p.datePaid);
-        const isShort  = p.amount < rate * 0.99;
+        const status   = w.notYet ? 'ontime' : w.status === 'late' || w.status === 'ontime' ? w.status : getRentStatus(ws, p.datePaid);
+        const isShort  = w.amount < rate - 0.01;
         const icon     = status === 'ontime' ? '✅' : '⚠️';
         const sColor   = status === 'ontime' ? 'var(--success)' : '#e07b39';
         const aColor   = isShort ? '#e07b39' : 'var(--success)';
-        const shortTxt = isShort ? `<div style="font-size:10px;color:#e07b39;">short ${fmt(rate - p.amount)}</div>` : '';
-        const catchUp  = p.notes && p.notes.includes('catch-up') ? `<div style="font-size:10px;color:var(--plum);">↳ ${p.notes}</div>` : '';
+        const shortTxt = isShort ? `<div style="font-size:10px;color:#e07b39;">short ${fmt(rate - w.amount)}</div>` : '';
+        const catchUp  = p.notes && p.notes.includes('catch-up') ? `<div style="font-size:10px;color:var(--plum);">↳ ${escapeHTML(p.notes)}</div>` : '';
         return `<div class="renter-history-row" onclick="openEditRentPayment('${p.id}','${renterId}')" style="cursor:pointer;">
           <span style="font-size:16px;">${icon}</span>
           <div style="flex:1;min-width:0;">
@@ -8624,22 +8130,22 @@ function openRenterDetail(renterId, histYear) {
             ${catchUp}
           </div>
           <div style="text-align:right;">
-            <div style="font-weight:700;color:${aColor};font-size:13px;">${fmt(p.amount)}</div>
+            <div style="font-weight:700;color:${aColor};font-size:13px;">${fmt(w.amount)}</div>
             ${shortTxt}
-            <div style="font-size:10px;color:${sColor};">${status === 'ontime' ? 'On Time' : 'Late'}</div>
+            <div style="font-size:10px;color:${sColor};">${w.notYet ? 'Paid early' : isShort ? 'Short' : status === 'ontime' ? 'On Time' : 'Late'}</div>
           </div>
           <div style="font-size:14px;color:var(--text-muted);margin-left:4px;">✎</div>
         </div>`;
       } else {
         return `<div class="renter-history-row" onclick="logMissingWeek('${renterId}','${ws}',${selectedYear})" style="opacity:0.85;cursor:pointer;">
-          <span style="font-size:16px;">❌</span>
+          <span style="font-size:16px;">${w.notYet ? '○' : '❌'}</span>
           <div style="flex:1;min-width:0;">
             <div style="font-size:12px;font-weight:500;">${formatWeekRange(ws)}</div>
-            <div style="font-size:11px;color:var(--text-muted);">No payment recorded · Tap to log one</div>
+            <div style="font-size:11px;color:var(--text-muted);">${w.notYet ? `Due ${formatDateShort(getWeekDue(ws))}` : 'No payment recorded'} · Tap to log one</div>
           </div>
           <div style="text-align:right;">
-            <div style="font-weight:700;color:var(--danger);font-size:13px;">−${fmt(rate)}</div>
-            <div style="font-size:10px;color:var(--danger);">Missing</div>
+            <div style="font-weight:700;color:${w.notYet ? 'var(--text-muted)' : 'var(--danger)'};font-size:13px;">${w.notYet ? '' : '−'}${fmt(rate)}</div>
+            <div style="font-size:10px;color:${w.notYet ? 'var(--text-muted)' : 'var(--danger)'};">${w.notYet ? 'This week' : 'Missing'}</div>
           </div>
           <div style="font-size:14px;color:var(--text-muted);margin-left:4px;">✎</div>
         </div>`;
@@ -8665,15 +8171,15 @@ function openRenterDetail(renterId, histYear) {
 
       <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px;">
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
-          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Expected</div>
+          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Rent Due</div>
           <div style="font-size:15px;font-weight:700;">${fmt(totalExpected)}</div>
         </div>
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
-          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Collected</div>
+          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Paid Toward It</div>
           <div style="font-size:15px;font-weight:700;color:var(--success);">${fmt(totalPaid)}</div>
         </div>
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
-          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Outstanding</div>
+          <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Still Owed</div>
           <div style="font-size:15px;font-weight:700;color:${outstanding > 0 ? 'var(--danger)' : 'var(--success)'};">${outstanding > 0 ? fmt(outstanding) : '✓ All Paid'}</div>
         </div>
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
@@ -8683,7 +8189,7 @@ function openRenterDetail(renterId, histYear) {
       </div>
 
       <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);margin-bottom:8px;">
-        ${selectedYear} · ${weeks.length} weeks · ${missedCount} missing${vacationCount > 0 ? ` · 🌴 ${vacationCount} vacation` : ''}
+        ${L.ahead > 0 ? `${fmt(L.ahead)} paid for later weeks<br>` : ''}${Math.abs(before) >= 0.01 ? `${before > 0 ? `Also owes ${fmt(before)}` : `Paid ${fmt(-before)} extra`} from before ${selectedYear}<br>` : ''}${selectedYear} · ${L.weeks.length} finished weeks · ${missedCount} missing${vacationCount > 0 ? ` · 🌴 ${vacationCount} vacation` : ''}
       </div>
       ${rows || '<p style="color:var(--text-muted);font-size:13px;text-align:center;padding:16px 0;">No weeks in this period</p>'}
     `);
@@ -9683,7 +9189,7 @@ async function gatherBusinessSnapshot() {
   const curYear = now.getFullYear();
   const curMonth = now.getMonth() + 1;
   const yearStr = String(curYear);
-  const employeeCategories = ['Vagaro Income', 'Chasity (Vagaro Income)'];
+  const books = { txns: allTxns, sums: allSums, rent: allRentPmts, renters: allRenters };
 
   // Monthly summaries for last 6 months
   const monthlySummaries = [];
@@ -9691,36 +9197,16 @@ async function gatherBusinessSnapshot() {
     let m = curMonth - i;
     let y = curYear;
     while (m <= 0) { m += 12; y--; }
-    const ms = `${y}-${String(m).padStart(2,'0')}`;
-    const mTxns = allTxns.filter(t => t.date?.startsWith(ms));
-    const mIncome = mTxns.filter(t => t.type === 'INCOME');
-    const mExpenses    = mTxns.filter(t => t.type === 'EXPENSE');
-    const mMonthlyExp  = mExpenses.filter(t => t.recurring);
-
-    const services = mIncome.filter(t => !employeeCategories.includes(t.category))
-      .reduce((s,t) => s + (t.serviceAmount||0), 0);
-    const tips = mIncome.filter(t => !employeeCategories.includes(t.category))
-      .reduce((s,t) => s + (t.tipAmount||0), 0);
-    const employeeInc = mIncome.filter(t => employeeCategories.includes(t.category))
-      .reduce((s,t) => s + (t.serviceAmount||0) + (t.tipAmount||0), 0);
-    const dailyExp   = mExpenses.filter(t => !t.recurring).reduce((s,t) => s + (t.amount||0), 0);
-    const monthlyExp = mMonthlyExp.reduce((s,t) => s + (t.amount||0), 0);
-    const rentCollected = allRentPmts.filter(p => p.datePaid?.startsWith(ms))
-      .reduce((s,p) => s + (p.amount||0), 0);
-
-    const mSums = allSums.filter(s => s.date?.startsWith(ms));
-    const clients = mSums.reduce((s,d) => s + (d.clientsSeen||0), 0);
-    const incomeEntries = mIncome.filter(t => !employeeCategories.includes(t.category)).length;
-    const uniqueClients = new Set(mIncome.filter(t => t.clientName?.trim() && !employeeCategories.includes(t.category)).map(t => t.clientName.trim().toLowerCase())).size;
+    const M = bookTotals(books, ...monthRange(y, m));
+    const mIncome = M.txns.filter(t => t.type === 'INCOME' && !isEmployeeSale(t));
+    const uniqueClients = new Set(mIncome.filter(t => t.clientName?.trim()).map(t => t.clientName.trim().toLowerCase())).size;
 
     monthlySummaries.push({
       month: monthName(m), year: y,
-      services, tips, employeeIncome: employeeInc,
-      dailyExpenses: dailyExp, monthlyExpenses: monthlyExp,
-      totalIncome: services + tips + employeeInc + rentCollected,
-      totalExpenses: dailyExp + monthlyExp,
-      netProfit: services + tips + employeeInc + rentCollected - dailyExp - monthlyExp,
-      rentCollected, clients, incomeEntries, uniqueClients,
+      services: M.services, tips: M.tips, employeeIncome: M.employee,
+      dailyExpenses: M.dailyExp, monthlyExpenses: M.monthlyExp,
+      totalIncome: M.income, totalExpenses: M.exp, netProfit: M.net,
+      rentCollected: M.rent, clients: M.clients, incomeEntries: mIncome.length, uniqueClients,
     });
   }
 
@@ -9734,7 +9220,7 @@ async function gatherBusinessSnapshot() {
 
   // Income by service category this year
   const incByCat = {};
-  allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'INCOME' && !employeeCategories.includes(t.category)).forEach(t => {
+  allTxns.filter(t => t.date?.startsWith(yearStr) && t.type === 'INCOME' && !isEmployeeSale(t)).forEach(t => {
     incByCat[t.category] = (incByCat[t.category] || 0) + (t.serviceAmount||0) + (t.tipAmount||0);
   });
   const topServices = Object.entries(incByCat).sort((a,b) => b[1] - a[1]).slice(0, 8)
@@ -9742,15 +9228,15 @@ async function gatherBusinessSnapshot() {
 
   // Client summary
   const clientMap = {};
-  allTxns.filter(t => t.type === 'INCOME' && t.clientName?.trim() && !employeeCategories.includes(t.category)).forEach(t => {
+  allTxns.filter(t => t.type === 'INCOME' && t.clientName?.trim() && !isEmployeeSale(t)).forEach(t => {
     const key = t.clientName.trim().toLowerCase();
-    if (!clientMap[key]) clientMap[key] = { name: t.clientName.trim(), visits: 0, spend: 0, lastVisit: '' };
-    clientMap[key].visits++;
+    if (!clientMap[key]) clientMap[key] = { name: t.clientName.trim(), days: new Set(), spend: 0, lastVisit: '' };
+    clientMap[key].days.add(t.date);
     clientMap[key].spend += (t.serviceAmount||0) + (t.tipAmount||0);
     if (t.date > clientMap[key].lastVisit) clientMap[key].lastVisit = t.date;
   });
   const clientList = Object.values(clientMap).sort((a,b) => b.spend - a.spend).slice(0, 15)
-    .map(c => `${alias(c.name)}: ${c.visits} visits, $${c.spend.toFixed(2)} total, last visit ${c.lastVisit}`);
+    .map(c => `${alias(c.name)}: ${c.days.size} visits, $${c.spend.toFixed(2)} total, last visit ${c.lastVisit}`);
 
   // Employee performance (YTD)
   const employees = state.employees || ['Chasity McGill'];
@@ -9807,11 +9293,11 @@ async function gatherBusinessSnapshot() {
     const empTotalCost = empPay + empTaxes;
     const empNetProfit = empServices - empTotalCost;
     const empMargin = empServices > 0 ? ((empNetProfit / empServices) * 100).toFixed(1) : 0;
-    const weeksWorked = Object.values(empWeeks).filter(w => w.services > 0 || w.pay > 0).length;
+    const weeksWorked = Object.values(empWeeks).filter(w => w.services > 0).length;
     const avgWeeklyRevenue = weeksWorked > 0 ? (empServices / weeksWorked).toFixed(0) : 0;
     const avgWeeklyPay = weeksWorked > 0 ? (empTotalCost / weeksWorked).toFixed(0) : 0;
     const avgWeeklyNet = weeksWorked > 0 ? (empNetProfit / weeksWorked).toFixed(0) : 0;
-    const BOOTH_RATE = 140;
+    const BOOTH_RATE = usualBoothRate(allRenters);
     const boothNet = BOOTH_RATE * weeksWorked;
     const boothDiff = empNetProfit - boothNet;
 
@@ -9829,33 +9315,9 @@ async function gatherBusinessSnapshot() {
     const realPmts = pmts.filter(p => !p.vacation);
     const lastPaid = realPmts.length > 0 ? realPmts[0].datePaid : 'never';
 
-    // Check last 8 weeks for on-time pattern
-    let onTime = 0;
-    let late = 0;
-    let missed = 0;
-    let vacation = 0;
-    const recentWeeks = [];
-    for (let i = 0; i < 8; i++) {
-      const ws = addDays(getWeekStart(todayStr()), -(i * 7));
-      if (!rentedInWeek(r, ws)) continue; // before they started
-      const pmt = pmts.find(p => p.weekStart === ws);
-      if (pmt && pmt.vacation) {
-        // Rent-free vacation week — excused, doesn't count against on-time
-        vacation++;
-        recentWeeks.push('vacation');
-      } else if (pmt) {
-        // Consider "on time" if paid within 2 days of week start
-        const wsDate = new Date(ws + 'T12:00:00');
-        const paidDate = new Date(pmt.datePaid + 'T12:00:00');
-        const daysLate = Math.floor((paidDate - wsDate) / 86400000);
-        if (daysLate <= 2) { onTime++; recentWeeks.push('on-time'); }
-        else { late++; recentWeeks.push(`late(${daysLate}d)`); }
-      } else {
-        missed++;
-        recentWeeks.push('missed');
-      }
-    }
-    return `- ${alias(r.name)}: Current rate $${currentRate}/week, ${pmts.length} payments ($${totalPaid.toFixed(0)} total), last paid ${lastPaid}, last 8 weeks: ${onTime} on-time, ${late} late, ${missed} missed${vacation > 0 ? `, ${vacation} rent-free vacation (excused)` : ''}`;
+    const L = rentLedger(r, allRentPmts), last8 = L.weeks.slice(-8);
+    const n = st => last8.filter(w => w.status === st).length;
+    return `- ${alias(r.name)}: Current rate $${currentRate}/week, ${realPmts.length} payments ($${totalPaid.toFixed(0)} total), last paid ${lastPaid}, owes $${L.owes.toFixed(2)} in total (${L.unpaid} unpaid and ${L.short} short weeks; current week not counted), last ${last8.length} finished weeks: ${n('ontime')} on-time, ${n('late')} late, ${n('short')} short, ${n('unpaid')} unpaid${n('vacation') ? `, ${n('vacation')} rent-free (excused)` : ''}`;
   });
 
   return `
@@ -9866,6 +9328,8 @@ Employees: ${employees.join(', ')} (income tracked via "Vagaro Income" category 
 EMPLOYEE PERFORMANCE (${curYear} YTD):
 ${employeeSnapshots.join('\n') || 'No employee data'}
 Note: Net Profit = Revenue generated by employee minus their pay and employer taxes. Tips are kept by the employee and not included in salon profit calculations. To estimate profitability of adding another employee, use the avg weekly revenue and cost figures above scaled by expected weeks worked.
+
+${curYear} SO FAR: ${(Y => `Income $${Y.income.toFixed(0)} (Services $${Y.services.toFixed(0)}, Tips $${Y.tips.toFixed(0)}, Employee $${Y.employee.toFixed(0)}, Booth rent $${Y.rent.toFixed(0)}) | Expenses $${Y.exp.toFixed(0)} | Net $${Y.net.toFixed(0)} | Clients ${Y.clients}`)(bookTotals(books, `${curYear}-01-01`, `${curYear}-12-31`))}
 
 MONTHLY PERFORMANCE (last 6 months):
 ${monthlySummaries.map(m => `${m.month} ${m.year}: Income $${m.totalIncome.toFixed(0)} (Services $${m.services.toFixed(0)}, Tips $${m.tips.toFixed(0)}, Employee $${m.employeeIncome.toFixed(0)}, Rent $${m.rentCollected.toFixed(0)}) | Expenses $${m.totalExpenses.toFixed(0)} (Daily $${m.dailyExpenses.toFixed(0)}, Monthly $${m.monthlyExpenses.toFixed(0)}) | Net $${m.netProfit.toFixed(0)} | Clients logged: ${m.clients}, Income entries: ${m.incomeEntries}, Unique named clients: ${m.uniqueClients}`).join('\n')}
@@ -9878,7 +9342,7 @@ ${topExpenses.join('\n')}
 
 BOOTH RENTERS (${activeRenters.length} active, total weekly rent: $${totalWeeklyRent}):
 ${renterInfo.join('\n') || 'None'}
-${formerRenters.map(r => `- ${alias(r.name)}: former renter, ended ${r.endDate}`).join('\n')}
+${formerRenters.map(r => `- ${alias(r.name)}: former renter, ended ${r.endDate}, owes $${rentLedger(r, allRentPmts).owes.toFixed(2)}`).join('\n')}
 
 CLIENT BOOK (top ${clientList.length} by spend) (Client and renter names are shown as initials for privacy.):
 ${clientList.join('\n') || 'No client names tracked yet'}
@@ -10340,53 +9804,32 @@ async function runTaxEstimateReport() {
 
   el.innerHTML = '<div style="text-align:center;padding:32px;color:var(--text-muted);">Calculating...</div>';
 
-  const yearStr = String(year);
-  const allTxns     = await db.transactions.toArray();
-  const allRentPmts = await db.rentPayments.toArray();
+  const books    = await loadBooks();
+  const Y        = bookTotals(books, `${year}-01-01`, `${year}-12-31`);
+  const ytdGrossRevenue = Y.income, ytdTotalExp = Y.exp, ytdNetIncome = Y.net;
 
-  const ytdTxns = allTxns.filter(t => t.date?.startsWith(yearStr));
+  // Rest of the year: entries so far, plus the last 12 months' pace for the days left
+  const today    = new Date();
+  const isOver   = year < today.getFullYear();
+  const H        = healthFigures(books.txns, books.rent, books.renters, todayStr());
+  const runRate  = H.base.services + H.rent.weekly * BH_RENT_WEEKS - H.base.expenses;
+  const leftOfYear = isOver ? 0 : (H.daysInYear - H.dayOfYear) / H.daysInYear;
+  const projectedAnnualNet = ytdNetIncome + runRate * leftOfYear;
+  const otherIncome = Math.max(0, parseFloat(document.getElementById('r-tax-other')?.value) || 0);
 
-  const ytdServices = ytdTxns.filter(t => t.type === 'INCOME')
-    .reduce((s, t) => s + (t.serviceAmount || 0) + (t.tipAmount || 0), 0);
-  const ytdRent = allRentPmts.filter(p => p.datePaid?.startsWith(yearStr))
-    .reduce((s, p) => s + (p.amount || 0), 0);
-  const ytdGrossRevenue = ytdServices + ytdRent;
-
-  const ytdTotalExp = ytdTxns.filter(t => t.type === 'EXPENSE')
-    .reduce((s, t) => s + (t.amount || 0), 0);
-  const ytdNetIncome = ytdGrossRevenue - ytdTotalExp;
-
-  const today = new Date();
-  const monthsElapsed = year < today.getFullYear() ? 12 : today.getMonth() + 1;
-  const projectedAnnualNet = monthsElapsed > 0 ? (ytdNetIncome / monthsElapsed) * 12 : 0;
-
-  // 2025 IRS tax brackets
-  const taxData = {
-    single: {
-      stdDeduction: 15000,
-      brackets: [
-        { rate: 0.10, upTo: 11925 },
-        { rate: 0.12, upTo: 48475 },
-        { rate: 0.22, upTo: 103350 },
-        { rate: 0.24, upTo: 197300 },
-        { rate: 0.32, upTo: 250525 },
-        { rate: 0.35, upTo: 626350 },
-        { rate: 0.37, upTo: Infinity },
-      ],
-    },
-    mfj: {
-      stdDeduction: 30000,
-      brackets: [
-        { rate: 0.10, upTo: 23850 },
-        { rate: 0.12, upTo: 96950 },
-        { rate: 0.22, upTo: 206700 },
-        { rate: 0.24, upTo: 394600 },
-        { rate: 0.32, upTo: 501050 },
-        { rate: 0.35, upTo: 751600 },
-        { rate: 0.37, upTo: Infinity },
-      ],
-    },
+  // IRS brackets and standard deductions by tax year (upper limits for 10, 12, 22, 24, 32, 35%)
+  const rates = [0.10, 0.12, 0.22, 0.24, 0.32, 0.35, 0.37];
+  const IRS = {
+    2025: { single: [15750, 11925, 48475, 103350, 197300, 250525, 626350], mfj: [31500, 23850, 96950, 206700, 394600, 501050, 751600] },
+    2026: { single: [16100, 12400, 50400, 105700, 201775, 256225, 640600], mfj: [32200, 24800, 100800, 211400, 403550, 512450, 768700] },
+    2027: { single: [16600, 12800, 52025, 109125, 208325, 264550, 661375], mfj: [33200, 25600, 104050, 218250, 416650, 529100, 793650] },
   };
+  const irsYears = Object.keys(IRS).map(Number);
+  const irsYear  = Math.min(Math.max(year, irsYears[0]), irsYears[irsYears.length - 1]);
+  const taxData  = {};
+  Object.entries(IRS[irsYear]).forEach(([status, [stdDeduction, ...limits]]) => {
+    taxData[status] = { stdDeduction, brackets: rates.map((rate, i) => ({ rate, upTo: limits[i] ?? Infinity })) };
+  });
 
   function calcFederalTax(taxableIncome, status) {
     if (taxableIncome <= 0) return 0;
@@ -10407,8 +9850,9 @@ async function runTaxEstimateReport() {
     const seTax        = netIncome * 0.9235 * 0.153;
     const seDeduction  = seTax * 0.5;
     const stdDeduction = taxData[filingStatus].stdDeduction;
-    const taxableIncome = Math.max(0, netIncome - seDeduction - stdDeduction);
-    const federalTax    = calcFederalTax(taxableIncome, filingStatus);
+    // Tax on the household with the salon, less tax on the household without it
+    const taxableIncome = Math.max(0, netIncome + otherIncome - seDeduction - stdDeduction);
+    const federalTax    = calcFederalTax(taxableIncome, filingStatus) - calcFederalTax(Math.max(0, otherIncome - stdDeduction), filingStatus);
     const totalTax      = seTax + federalTax;
     const effectiveRate = (totalTax / netIncome) * 100;
     return { seTax, federalTax, totalTax, effectiveRate, seDeduction, taxableIncome };
@@ -10416,34 +9860,27 @@ async function runTaxEstimateReport() {
 
   const projectedTaxes = calcTaxes(Math.max(0, projectedAnnualNet));
 
-  // IRS quarterly periods (Q2 is only Apr–May per IRS schedule)
+  // IRS quarterly periods. A due date on a weekend or the January holiday moves to the next working day.
+  const dueDate = (y, m, d) => {
+    const x = new Date(y, m - 1, d);
+    const closed = () => x.getDay() % 6 === 0 || (m === 1 && x.getDay() === 1 && x.getDate() >= 15 && x.getDate() <= 21);
+    while (closed()) x.setDate(x.getDate() + 1);
+    return x.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  };
   const quarters = [
-    { q: 1, label: 'Q1', period: 'Jan – Mar', due: `Apr 15, ${year}`,     months: [1,2,3] },
-    { q: 2, label: 'Q2', period: 'Apr – May', due: `Jun 16, ${year}`,     months: [4,5] },
-    { q: 3, label: 'Q3', period: 'Jun – Aug', due: `Sep 15, ${year}`,     months: [6,7,8] },
-    { q: 4, label: 'Q4', period: 'Sep – Dec', due: `Jan 15, ${year + 1}`, months: [9,10,11,12] },
+    { q: 1, label: 'Q1', period: 'Jan – Mar', due: dueDate(year, 4, 15),     months: [1, 3] },
+    { q: 2, label: 'Q2', period: 'Apr – May', due: dueDate(year, 6, 15),     months: [4, 5] },
+    { q: 3, label: 'Q3', period: 'Jun – Aug', due: dueDate(year, 9, 15),     months: [6, 8] },
+    { q: 4, label: 'Q4', period: 'Sep – Dec', due: dueDate(year + 1, 1, 15), months: [9, 12] },
   ];
 
   const currentMonth = today.getMonth() + 1;
   const currentQ = currentMonth <= 3 ? 1 : currentMonth <= 5 ? 2 : currentMonth <= 8 ? 3 : 4;
 
-  const quarterNetIncome = quarters.map(({ months }) => {
-    const qTxns = allTxns.filter(t => {
-      if (!t.date?.startsWith(yearStr)) return false;
-      const m = parseInt(t.date.split('-')[1]);
-      return months.includes(m);
-    });
-    const qInc  = qTxns.filter(t => t.type === 'INCOME').reduce((s, t) => s + (t.serviceAmount || 0) + (t.tipAmount || 0), 0);
-    const qRent = allRentPmts.filter(p => {
-      if (!p.datePaid?.startsWith(yearStr)) return false;
-      return months.includes(parseInt(p.datePaid.split('-')[1]));
-    }).reduce((s, p) => s + (p.amount || 0), 0);
-    const qTotalExp = qTxns.filter(t => t.type === 'EXPENSE').reduce((s, t) => s + (t.amount || 0), 0);
-    return (qInc + qRent) - qTotalExp;
-  });
+  const quarterNetIncome = quarters.map(({ months: [m1, m2] }) => bookTotals(books, monthRange(year, m1)[0], monthRange(year, m2)[1]).net);
 
   const qPayment = projectedTaxes.totalTax / 4;
-  const filingLabel = filingStatus === 'single' ? 'Single, $15,000 std. deduction' : 'Married Filing Jointly, $30,000 std. deduction';
+  const filingLabel = `${filingStatus === 'single' ? 'Single' : 'Married Filing Jointly'}, $${taxData[filingStatus].stdDeduction.toLocaleString('en-US')} standard deduction`;
 
   el.innerHTML = `
     <div class="report-section-title">${year} Quarterly Tax Estimate</div>
@@ -10466,14 +9903,14 @@ async function runTaxEstimateReport() {
 
     <div style="border:1.5px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px;">
       <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);margin-bottom:10px;">
-        Full-Year Projection (${monthsElapsed === 12 ? 'Final' : `based on ${monthsElapsed} mo.`})
+        Full-Year Projection (${isOver ? 'year complete' : 'entries so far + last 12 months\' pace'})
       </div>
       <div style="display:flex;justify-content:space-between;margin-bottom:6px;font-size:14px;">
         <span style="color:var(--text-muted);">Projected Net Income</span>
         <span style="font-weight:600;">${fmt(projectedAnnualNet)}</span>
       </div>
       <div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:14px;">
-        <span style="color:var(--text-muted);">Self-Employment Tax (15.3%)</span>
+        <span style="color:var(--text-muted);">Self-Employment Tax</span>
         <span style="font-weight:600;color:var(--danger);">${fmt(projectedTaxes.seTax)}</span>
       </div>
       <div style="display:flex;justify-content:space-between;margin-bottom:6px;font-size:14px;">
@@ -10520,8 +9957,10 @@ async function runTaxEstimateReport() {
 
     <div style="background:var(--gold-lighter);border-radius:10px;padding:14px;font-size:12px;color:var(--text-muted);line-height:1.6;">
       <strong style="color:var(--text);">How is this calculated?</strong><br>
-      Uses 2025 IRS tax brackets (${filingLabel}). Self-employment tax = net × 92.35% × 15.3%.
-      Half of SE tax is deducted before federal tax is applied. Quarterly payments = projected annual tax ÷ 4.<br><br>
+      Uses ${irsYear} IRS tax brackets (${filingLabel}).${irsYear !== year ? ` ${year} brackets aren't in the app yet.` : ''} Self-employment tax = net × 92.35% × 15.3%.
+      Half of SE tax is deducted before federal tax is applied. Quarterly payments = projected annual tax ÷ 4.<br>
+      ${filingStatus === 'mfj' && !otherIncome ? '<strong>Filing jointly:</strong> add your spouse\'s income above. Without it, the federal tax shown is too low.<br>' : ''}
+      Credits, state taxes and special deductions, such as the ones for business income or tips, aren't included.<br><br>
       <strong style="color:var(--text);">⚠️ Estimate only</strong> — not tax advice. Consult a tax professional for your actual filings.
     </div>
   `;
@@ -10531,152 +9970,205 @@ async function runTaxEstimateReport() {
 // BUSINESS HEALTH VIEW
 // ----------------------------------------------------------------
 
+// Yearly totals from before this app had full entries. Any year with a full set of
+// entries uses those instead (see healthFigures).
+const BH_RECORDED = {
+  2021: { exp: 69751.69 },
+  2022: { exp: 79228.86 },
+  2023: { exp: 83269.03 },
+  2024: { exp: 84087.61 },
+  2025: { exp: 99649.42, employee: true, estGross: 170949, estNet: 72000 },
+};
+const BH_RENT_WEEKS = 51; // renters get one free week at Christmas
+
+// Every number on the Health tab, worked out from the entries as of a given day.
+function healthFigures(txns, rentPmts, renters, today) {
+  const year  = parseInt(today.slice(0, 4));
+  const norm  = s => (s || '').toLowerCase().replace(/[^a-z]/g, '');
+  const days  = (a, b) => Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 86400000);
+  const isEmpSale = t => t.type === 'INCOME' && (t.category || '').includes('Vagaro Income');
+  const isEmpCost = t => t.type === 'EXPENSE' && t.category === 'Employee Pay';
+  const empName   = t => t.employee || 'Chasity McGill';
+
+  const totals = inRange => {
+    const r = { own: 0, empSales: 0, rent: 0, exp: 0, empCost: 0, employees: {}, expMonths: new Set() };
+    txns.forEach(t => {
+      if (!t.date || !inRange(t.date)) return;
+      const emp = isEmpSale(t) || isEmpCost(t)
+        ? (r.employees[empName(t)] = r.employees[empName(t)] || { sales: 0, cost: 0 }) : null;
+      if (t.type === 'INCOME') {
+        const amt = (t.serviceAmount || 0) + (t.tipAmount || 0);
+        if (isEmpSale(t)) { r.empSales += amt; emp.sales += amt; } else r.own += amt;
+      } else if (t.type === 'EXPENSE') {
+        r.exp += t.amount || 0;
+        r.expMonths.add(t.date.slice(0, 7));
+        if (isEmpCost(t)) { r.empCost += t.amount || 0; emp.cost += t.amount || 0; }
+      }
+    });
+    rentPmts.forEach(p => { if (p.datePaid && inRange(p.datePaid)) r.rent += p.amount || 0; });
+    r.gross = r.own + r.empSales + r.rent;
+    r.net   = r.gross - r.exp;
+    return r;
+  };
+
+  const ytd = totals(d => d.startsWith(String(year)));
+
+  // Last 12 months, scaled up only if there are fewer than 12 months of entries
+  const yearAgo = `${year - 1}${today.slice(4) === '-02-29' ? '-02-28' : today.slice(4)}`;
+  const last12  = totals(d => d > yearAgo && d <= today);
+  const dates   = txns.filter(t => t.date && t.date > yearAgo && t.date <= today).map(t => t.date).sort();
+  const covered = dates.length ? days(dates[0], today) + 1 : 0;
+  const scale   = covered > 0 && covered < 350 ? 365 / covered : 1;
+
+  const incomeDates = txns.filter(t => t.type === 'INCOME' && t.date && t.date <= today).map(t => t.date).sort();
+  const lastIncome  = incomeDates[incomeDates.length - 1] || null;
+  const daysBehind  = lastIncome ? days(lastIncome, today) : null;
+
+  // Year-by-year history: real entries where a finished year has them, otherwise the recorded total
+  const entryYears = new Set(txns.map(t => parseInt((t.date || '').slice(0, 4))).filter(y => y > 2000 && y < year));
+  const history = [...new Set([...Object.keys(BH_RECORDED).map(Number), ...entryYears])]
+    .filter(y => y < year).sort((a, b) => a - b).map(y => {
+      const rec = BH_RECORDED[y];
+      const t   = entryYears.has(y) ? totals(d => d.startsWith(String(y))) : null;
+      if (t && (t.expMonths.size >= 11 || !rec)) {
+        return { year: y, exp: t.exp, gross: t.gross, net: t.net, core: t.exp - t.empCost, fromEntries: true };
+      }
+      return { year: y, exp: rec.exp, estGross: rec.estGross, estNet: rec.estNet, core: rec.employee ? null : rec.exp };
+    });
+
+  // Average yearly growth in expenses, leaving out employee pay so years compare fairly
+  const core   = history.filter(h => h.core > 0);
+  const first  = core[0], final = core[core.length - 1];
+  const growth = core.length > 1
+    ? { from: first.year, to: final.year, pct: (Math.pow(final.core / first.core, 1 / (final.year - first.year)) - 1) * 100 }
+    : { from: null, to: null, pct: 3 };
+
+  // Booth rent as it stands: each current renter at their own rate
+  const current = renters.filter(isCurrentRenter);
+  const rates   = current.map(r => {
+    const start = r.startDate || today;
+    return getRateForWeek({ ...r, rateHistory: r.rateHistory && r.rateHistory.length ? sortRateHistory(r.rateHistory) : null }, start > today ? start : today);
+  });
+  const weeklyRent = rates.reduce((s, x) => s + x, 0);
+  const counts = {};
+  rates.forEach(x => { counts[x] = (counts[x] || 0) + 1; });
+  const usualRate = rates.length
+    ? Number(Object.keys(counts).sort((a, b) => counts[b] - counts[a] || b - a)[0]) : 140;
+
+  // An employee who now rents a booth: count her rent going forward, not her sales and pay
+  const moved = Object.entries(last12.employees)
+    .filter(([name]) => current.some(r => norm(r.name) === norm(name) || norm(r.name) === norm(name.split(' ')[0])))
+    .map(([name, v]) => ({ name, sales: v.sales * scale, cost: v.cost * scale }));
+  const movedSales = moved.reduce((s, m) => s + m.sales, 0);
+  const movedCost  = moved.reduce((s, m) => s + m.cost, 0);
+
+  return {
+    year, ytd, lastIncome, daysBehind, history, growth, moved, covered, scaled: scale > 1,
+    dayOfYear: days(`${year}-01-01`, today) + 1, daysInYear: days(`${year}-01-01`, `${year}-12-31`) + 1,
+    last12: { gross: last12.gross * scale, exp: last12.exp * scale, net: last12.net * scale, rent: last12.rent * scale },
+    rent: { count: current.length, weekly: weeklyRent, usualRate, avg: rates.length ? weeklyRent / rates.length : usualRate },
+    base: {
+      services: (last12.own + last12.empSales) * scale - movedSales,
+      expenses: last12.exp * scale - movedCost,
+    },
+  };
+}
+
 async function renderBusinessHealthView() {
   const content = document.getElementById('app-content');
   const hdr = document.getElementById('header-actions');
   if (hdr) hdr.innerHTML = '';
 
-  const yearStr = '2026';
-  const now = new Date();
-
-  const [allTxns, allRentPmts] = await Promise.all([
+  const [allTxns, allRentPmts, renters] = await Promise.all([
     db.transactions.toArray(),
     db.rentPayments.toArray(),
+    db.renters.toArray(),
   ]);
 
-  // All income transactions for 2026 (includes Annette's services AND Chasity's Vagaro Income —
-  // these are separate transaction records, not duplicates)
-  const ytdServiceIncome = allTxns
-    .filter(t => t.date?.startsWith(yearStr) && t.type === 'INCOME')
-    .reduce((s, t) => s + (t.serviceAmount || 0) + (t.tipAmount || 0), 0);
-  const ytdExpenses = allTxns
-    .filter(t => t.date?.startsWith(yearStr) && t.type === 'EXPENSE')
-    .reduce((s, t) => s + (t.amount || 0), 0);
-  const ytdRentCollected = allRentPmts
-    .filter(p => p.datePaid?.startsWith(yearStr))
-    .reduce((s, p) => s + (p.amount || 0), 0);
-  const ytdRevenue = ytdServiceIncome + ytdRentCollected;
-  const ytdNet     = ytdRevenue - ytdExpenses;
+  const h = healthFigures(allTxns, allRentPmts, renters, todayStr());
+  const { year, ytd, last12, history, growth, rent } = h;
+  const good = n => n >= 0 ? '#A8E6C0' : '#FFB3A7';
 
-  // Weeks elapsed derived from booth rent collected (5 renters × $140/wk = $700/wk)
-  // This is the authoritative ruler for annualization — more reliable than calendar weeks
-  const WEEKLY_RENT_RATE = 700; // 5 × $140
-  const weeksElapsed = ytdRentCollected > 0 ? ytdRentCollected / WEEKLY_RENT_RATE : 1;
-  const coveragePct  = Math.min(100, Math.round((weeksElapsed / 52) * 100));
-
-  // Annualized projections
-  const annRevenue   = (ytdRevenue   / weeksElapsed) * 52;
-  const annExpenses  = (ytdExpenses  / weeksElapsed) * 52;
-  const annNet       = annRevenue - annExpenses;
-  // Booth rent annualized at 51 weeks (one free Christmas week)
-  const annBoothRent = (ytdRentCollected / weeksElapsed) * 51;
-  // Personal services annualized = total annualized revenue minus annualized booth rent
-  const annPersonal  = annRevenue - annBoothRent;
-
-  const HIST = [
-    { year: 2021, exp: 69751.69 },
-    { year: 2022, exp: 79228.86 },
-    { year: 2023, exp: 83269.03 },
-    { year: 2024, exp: 84087.61 },
-    { year: 2025, exp: 99649.42 },
-  ];
-  const maxHistExp   = Math.max(...HIST.map(h => h.exp));
-  const BOOTH_2025   = 35700;
-  const GROSS_2025   = 170949;
-  const NET_MID_2025 = 72000;
-
-  const histBars = HIST.map(h => {
-    const w       = Math.round((h.exp / maxHistExp) * 100);
-    const is2025  = h.year === 2025;
-    const barColor = is2025
-      ? 'linear-gradient(90deg,var(--gold),#D4A574)'
-      : 'linear-gradient(90deg,var(--plum),var(--plum-light))';
-    return `
-      <div style="margin-bottom:${is2025 ? 4 : 10}px;">
+  // Expense bars: finished years, then this year so far
+  const bars = [...history, { year, exp: ytd.exp, gross: ytd.gross, net: ytd.net, fromEntries: true, soFar: true }];
+  const maxExp = Math.max(1, ...bars.map(x => x.exp));
+  const small = (txt) => `<div style="font-size:11px;color:var(--text-muted);margin-top:3px;">${txt}</div>`;
+  const histBars = bars.map(x => `
+      <div class="bh-year" style="margin-bottom:12px;">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:3px;">
-          <span style="font-size:13px;font-weight:600;color:${is2025 ? 'var(--gold-dark)' : 'var(--text)'};">${h.year}</span>
-          <span style="font-size:13px;font-weight:700;color:${is2025 ? 'var(--gold-dark)' : 'var(--text)'};">${fmt(h.exp)}</span>
+          <span style="font-size:13px;font-weight:600;color:var(--text);">${x.year}${x.soFar ? ' so far' : ''}</span>
+          <span style="font-size:13px;font-weight:700;color:var(--text);">${fmt(x.exp)}</span>
         </div>
         <div style="height:6px;background:var(--gold-light);border-radius:3px;overflow:hidden;">
-          <div style="height:100%;width:${w}%;background:${barColor};border-radius:3px;"></div>
+          <div style="height:100%;width:${Math.round(x.exp / maxExp * 100)}%;background:${x.fromEntries ? 'linear-gradient(90deg,var(--gold),#D4A574)' : 'linear-gradient(90deg,var(--plum),var(--plum-light))'};border-radius:3px;"></div>
         </div>
-        ${is2025 ? `<div style="font-size:10px;color:var(--gold-dark);margin-top:3px;margin-bottom:8px;font-style:italic;">Includes new employee costs — excluded from CAGR calculation</div>` : ''}
-      </div>`;
-  }).join('');
+        ${x.fromEntries ? small(`Gross ${fmt(x.gross)} · Net ${fmt(x.net)}`)
+          : x.estGross ? small(`Gross about ${fmt(x.estGross)} · Net about ${fmt(x.estNet)} (estimates)`) : ''}
+      </div>`).join('');
+
+  const extraMax   = rent.count + 5;
+  const growthPct  = Math.min(15, Math.max(0, Math.round(growth.pct * 10) / 10));
+  const growthNote = growth.from ? `${growth.from}–${growth.to} average, without employee pay` : 'Not enough history yet';
 
   content.innerHTML = `
     <div style="padding:16px 16px 100px;">
 
-      <!-- YTD ACTUALS + ANNUALIZED SUMMARY -->
-      <div style="background:var(--plum);border-radius:16px;padding:18px 16px;margin-bottom:16px;color:#fff;">
+      <!-- THIS YEAR + LAST 12 MONTHS -->
+      <div id="bh-top" style="background:var(--plum);border-radius:16px;padding:18px 16px;margin-bottom:16px;color:#fff;">
         <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:12px;">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:.8px;opacity:.7;font-weight:600;">2026 Year-to-Date Actuals</div>
-          <div style="font-size:10px;opacity:.6;">${weeksElapsed.toFixed(1)} wks · ${coveragePct}% of year</div>
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:.8px;opacity:.7;font-weight:600;">${year} So Far</div>
+          <div style="font-size:10px;opacity:.6;">Day ${h.dayOfYear} of ${h.daysInYear}</div>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px;">
           <div>
             <div style="font-size:10px;opacity:.6;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px;">Gross Revenue</div>
-            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytdRevenue)}</div>
+            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytd.gross)}</div>
           </div>
           <div>
             <div style="font-size:10px;opacity:.6;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px;">Total Expenses</div>
-            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytdExpenses)}</div>
+            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytd.exp)}</div>
           </div>
           <div>
             <div style="font-size:10px;opacity:.6;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px;">Booth Rent</div>
-            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytdRentCollected)}</div>
+            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;">${fmt(ytd.rent)}</div>
           </div>
           <div>
             <div style="font-size:10px;opacity:.6;text-transform:uppercase;letter-spacing:.5px;margin-bottom:2px;">Net Income</div>
-            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;color:${ytdNet >= 0 ? '#A8E6C0' : '#FFB3A7'};">${fmt(ytdNet)}</div>
+            <div style="font-size:22px;font-weight:800;letter-spacing:-.5px;color:${good(ytd.net)};">${fmt(ytd.net)}</div>
           </div>
         </div>
         <div style="border-top:1px solid rgba(255,255,255,.2);padding-top:12px;">
-          <div style="font-size:10px;text-transform:uppercase;letter-spacing:.7px;opacity:.7;font-weight:600;margin-bottom:8px;">Annualized Run Rate (÷ ${weeksElapsed.toFixed(1)} wks × 52)</div>
+          <div style="font-size:10px;text-transform:uppercase;letter-spacing:.7px;opacity:.7;font-weight:600;margin-bottom:8px;">${h.scaled ? `Full-Year Pace (from ${h.covered} days of entries)` : 'Last 12 Months'}</div>
           <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
             <div>
-              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Revenue/yr</div>
-              <div style="font-size:16px;font-weight:800;">${fmt(annRevenue)}</div>
+              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Revenue</div>
+              <div style="font-size:16px;font-weight:800;">${fmt(last12.gross)}</div>
             </div>
             <div>
-              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Expenses/yr</div>
-              <div style="font-size:16px;font-weight:800;">${fmt(annExpenses)}</div>
+              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Expenses</div>
+              <div style="font-size:16px;font-weight:800;">${fmt(last12.exp)}</div>
             </div>
             <div>
-              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Net/yr</div>
-              <div style="font-size:16px;font-weight:800;color:${annNet >= 0 ? '#A8E6C0' : '#FFB3A7'};">${fmt(annNet)}</div>
+              <div style="font-size:10px;opacity:.55;margin-bottom:2px;">Net</div>
+              <div style="font-size:16px;font-weight:800;color:${good(last12.net)};">${fmt(last12.net)}</div>
             </div>
           </div>
         </div>
-        <div style="margin-top:10px;font-size:10px;opacity:.5;line-height:1.5;">
-          Revenue includes Annette's services + Chasity (Vagaro Income) — separate streams, not duplicates.
-          Booth rent annualized at 51 weeks (one free Christmas week).
+        ${h.daysBehind !== null && h.daysBehind > 14 ? `<div id="bh-behind" style="margin-top:12px;padding:10px;border-radius:8px;background:rgba(255,255,255,.14);font-size:12px;line-height:1.5;">The last income entry is ${formatDateDisplay(h.lastIncome)}, so these numbers are low until entries catch up.</div>` : ''}
+        <div style="margin-top:10px;font-size:10px;opacity:.6;line-height:1.5;">
+          Revenue is Annette's services and tips, employee sales, and booth rent received.
         </div>
       </div>
 
       <div style="background:#fff;border-radius:16px;padding:16px;margin-bottom:16px;box-shadow:0 1px 6px rgba(92,61,78,.07);">
-        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);font-weight:600;margin-bottom:14px;">Historical Expense Trend</div>
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);font-weight:600;margin-bottom:14px;">Expenses by Year</div>
         ${histBars}
-        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
-          <div style="text-align:center;">
-            <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px;">Organic CAGR</div>
-            <div style="font-size:18px;font-weight:800;color:var(--danger);">6.5%</div>
-            <div style="font-size:9px;color:var(--text-muted);margin-top:2px;">2021–2024</div>
-          </div>
-          <div style="text-align:center;">
-            <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px;">2025 Gross</div>
-            <div style="font-size:18px;font-weight:800;color:var(--plum);">~$171k</div>
-          </div>
-          <div style="text-align:center;">
-            <div style="font-size:10px;color:var(--text-muted);text-transform:uppercase;letter-spacing:.4px;margin-bottom:3px;">2025 Net</div>
-            <div style="font-size:18px;font-weight:800;color:var(--success);">~$72k</div>
-          </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+          <div style="font-size:12px;color:var(--text-muted);line-height:1.5;">Yearly expense growth<br>${growthNote}</div>
+          <div style="font-size:18px;font-weight:800;color:var(--danger);white-space:nowrap;">${growth.from ? growth.pct.toFixed(1) + '%' : '—'}</div>
         </div>
         <div style="margin-top:10px;font-size:11px;color:var(--text-muted);line-height:1.6;">
-          Organic CAGR 6.5% = ($84,087 ÷ $69,752)<sup>1/3</sup> − 1, using 2021–2024 only.
-          2025 excluded: new employee onboarding inflated expenses and is not representative of underlying cost growth.<br>
-          Booth rent: 5 renters × $140/wk × 51 weeks = ${fmt(BOOTH_2025)}/yr &nbsp;·&nbsp;
-          2025 implied gross: ~${fmt(GROSS_2025)} &nbsp;·&nbsp; 2025 net midpoint: ~${fmt(NET_MID_2025)}
+          Gold bars come from entries in this app. Purple bars are yearly totals recorded before then.
         </div>
       </div>
 
@@ -10686,27 +10178,27 @@ async function renderBusinessHealthView() {
 
         <div style="margin-bottom:18px;">
           <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;">
-            <label style="font-size:13px;font-weight:600;color:var(--text);">Weekly booth rent / renter</label>
-            <span style="font-size:16px;font-weight:800;color:var(--plum);" id="bh-val-rent">$140/wk</span>
+            <label style="font-size:13px;font-weight:600;color:var(--text);">Weekly rent increase per renter</label>
+            <span style="font-size:16px;font-weight:800;color:var(--plum);" id="bh-val-rent">+$0/wk</span>
           </div>
-          <input type="range" id="bh-rent" min="140" max="300" value="140" step="5"
+          <input type="range" id="bh-rent" min="0" max="160" value="0" step="5"
             style="width:100%;accent-color:var(--plum);height:4px;cursor:pointer;"
             oninput="bhUpdate()">
           <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-muted);margin-top:3px;">
-            <span>$140/wk (current)</span><span>$300/wk</span>
+            <span>${rent.count ? `Now ${rent.count > 1 ? 'averaging ' : ''}$${Math.round(rent.avg * 100) / 100}/wk` : 'No renters'}</span><span>+$160/wk</span>
           </div>
         </div>
 
         <div style="margin-bottom:18px;">
           <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;">
             <label style="font-size:13px;font-weight:600;color:var(--text);">Number of booth renters</label>
-            <span style="font-size:16px;font-weight:800;color:var(--plum);" id="bh-val-renters">5 (current)</span>
+            <span style="font-size:16px;font-weight:800;color:var(--plum);" id="bh-val-renters">${rent.count} (current)</span>
           </div>
-          <input type="range" id="bh-renters" min="5" max="10" value="5" step="1"
+          <input type="range" id="bh-renters" min="0" max="${extraMax}" value="${rent.count}" step="1"
             style="width:100%;accent-color:var(--plum);height:4px;cursor:pointer;"
             oninput="bhUpdate()">
           <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-muted);margin-top:3px;">
-            <span>5 (current)</span><span>10 renters</span>
+            <span>0</span><span>${extraMax} renters</span>
           </div>
         </div>
 
@@ -10738,21 +10230,22 @@ async function renderBusinessHealthView() {
 
         <div>
           <div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:5px;">
-            <label style="font-size:13px;font-weight:600;color:var(--text);">Expense growth (CAGR)</label>
-            <span style="font-size:16px;font-weight:800;color:var(--danger);" id="bh-val-cagr">6.5%</span>
+            <label style="font-size:13px;font-weight:600;color:var(--text);">Yearly expense growth</label>
+            <span style="font-size:16px;font-weight:800;color:var(--danger);" id="bh-val-cagr">${growthPct.toFixed(1)}%</span>
           </div>
-          <input type="range" id="bh-cagr" min="3" max="15" value="6.5" step="0.1"
+          <input type="range" id="bh-cagr" min="0" max="15" value="${growthPct}" step="0.1"
             style="width:100%;accent-color:var(--danger);height:4px;cursor:pointer;"
             oninput="bhUpdate()">
           <div style="display:flex;justify-content:space-between;font-size:10px;color:var(--text-muted);margin-top:3px;">
-            <span>3% (controlled)</span><span>15% (high)</span>
+            <span>0% (flat)</span><span>15% (high)</span>
           </div>
         </div>
       </div>
 
       <div style="background:#fff;border-radius:16px;padding:16px;margin-bottom:16px;box-shadow:0 1px 6px rgba(92,61,78,.07);">
-        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);font-weight:600;margin-bottom:2px;">5-Year Projection (2026–2031)</div>
-        <div style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">Based on 2026 YTD annualized + scenario inputs</div>
+        <div style="font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--text-muted);font-weight:600;margin-bottom:2px;">5-Year Projection (${year + 1}–${year + 5})</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:14px;">Starts from ${h.scaled ? 'your pace so far' : 'the last 12 months'}, with your current renters at ${BH_RENT_WEEKS} weeks a year</div>
+        ${h.moved.map(m => `<div class="bh-moved" style="font-size:12px;color:var(--text);background:var(--gold-lighter);border-radius:8px;padding:10px;margin-bottom:12px;line-height:1.5;">${escapeHTML(m.name)} is now a booth renter, so the projection counts her rent and leaves out her sales (${fmt(m.sales)}) and pay (${fmt(m.cost)}).</div>`).join('')}
         <div style="position:relative;height:230px;">
           <canvas id="bh-chart-main"></canvas>
         </div>
@@ -10790,19 +10283,20 @@ async function renderBusinessHealthView() {
     </div>
   `;
 
-  // annPersonal = annualized personal services (total revenue minus booth rent, both at 52 weeks)
-  // annExpenses = annualized total expenses — these are the correct projection baselines
-  window._bhData = { base2026Personal: annPersonal, base2026Expenses: annExpenses };
+  window._bhData = { year, base: h.base, rent, growthPct, growth };
   bhUpdate();
 }
 
-function bhProjection(basePersonal, baseExpenses, weeklyRent, renterCount, svcPct, growthPct, cagrPct) {
-  return [2026, 2027, 2028, 2029, 2030, 2031].map((year, i) => {
-    const boothRent = renterCount * weeklyRent * 51;
-    const personal  = basePersonal * (1 + svcPct / 100) * Math.pow(1 + growthPct / 100, i);
-    const gross     = personal + boothRent;
-    const expenses  = baseExpenses * Math.pow(1 + cagrPct / 100, i);
-    return { year, gross, expenses, net: gross - expenses };
+// Now (the last 12 months at today's rent), then the next five years
+function bhProjection(rentIncrease, renterCount, svcPct, growthPct, expPct) {
+  const { year, base, rent } = window._bhData;
+  const diff   = renterCount - rent.count;
+  const weekly = rent.weekly + diff * (diff > 0 ? rent.usualRate : rent.avg) + rentIncrease * renterCount;
+  return [0, 1, 2, 3, 4, 5].map(i => {
+    const services = base.services * (1 + svcPct / 100) * Math.pow(1 + growthPct / 100, i);
+    const gross    = services + weekly * BH_RENT_WEEKS;
+    const expenses = base.expenses * Math.pow(1 + expPct / 100, i);
+    return { year: year + i, label: i === 0 ? 'Now' : String(year + i), gross, expenses, net: gross - expenses };
   });
 }
 
@@ -10874,24 +10368,23 @@ function bhUpdate() {
   const cagrEl    = document.getElementById('bh-cagr');
   if (!rentEl || !window._bhData) return;
 
-  const weeklyRent  = parseFloat(rentEl.value);
+  const weeklyRent  = parseFloat(rentEl.value); // increase per renter
   const renterCount = parseInt(rentersEl.value);
+  const diff        = renterCount - window._bhData.rent.count;
   const svcPct      = parseFloat(svcEl.value);
   const growthPct   = parseFloat(growthEl.value);
   const cagrPct     = parseFloat(cagrEl.value);
 
-  document.getElementById('bh-val-rent').textContent    = `$${weeklyRent}/wk`;
-  document.getElementById('bh-val-renters').textContent = renterCount === 5
-    ? '5 (current)' : `${renterCount} (+${renterCount - 5} new)`;
+  document.getElementById('bh-val-rent').textContent    = `+$${weeklyRent}/wk`;
+  document.getElementById('bh-val-renters').textContent = diff === 0
+    ? `${renterCount} (current)` : `${renterCount} (${diff > 0 ? '+' : '−'}${Math.abs(diff)})`;
   document.getElementById('bh-val-svc').textContent     = `+${svcPct}%`;
   document.getElementById('bh-val-growth').textContent  = `+${growthPct}%/yr`;
   document.getElementById('bh-val-cagr').textContent    = `${cagrPct.toFixed(1)}%`;
 
-  const { base2026Personal, base2026Expenses } = window._bhData;
-
-  const rows         = bhProjection(base2026Personal, base2026Expenses, weeklyRent, renterCount, svcPct, growthPct, cagrPct);
-  const rowsBaseline = bhProjection(base2026Personal, base2026Expenses, 140, 5, 0, 0, cagrPct);
-  const labels       = rows.map(r => String(r.year));
+  const rows         = bhProjection(weeklyRent, renterCount, svcPct, growthPct, cagrPct);
+  const rowsBaseline = bhProjection(0, window._bhData.rent.count, 0, 0, cagrPct);
+  const labels       = rows.map(r => r.label);
 
   drawLineChart('bh-chart-main', labels, [
     { label: 'Gross Revenue', data: rows.map(r => Math.round(r.gross)),    color: '#5C3D4E' },
@@ -10911,65 +10404,39 @@ function buildBhNarrative(rows, rowsBaseline, weeklyRent, renterCount, svcPct, g
   const el = document.getElementById('bh-narrative');
   if (!el) return;
 
+  const { rent, growthPct: usual, growth } = window._bhData;
   const last           = rows[rows.length - 1];
-  const cumulativeDiff = rows.reduce((s, r, i) => s + r.net - rowsBaseline[i].net, 0);
-  const rentDiff       = weeklyRent - 140;
-  const extraRenters   = renterCount - 5;
-  const annRentGain    = renterCount * rentDiff * 51;
-  const isBaseline     = rentDiff === 0 && extraRenters === 0 && svcPct === 0 && growthPct === 0;
+  const cumulativeDiff = rows.slice(1).reduce((s, r, i) => s + r.net - rowsBaseline[i + 1].net, 0);
+  const extraRenters   = renterCount - rent.count;
+  const plural         = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const isBaseline     = weeklyRent === 0 && extraRenters === 0 && svcPct === 0 && growthPct === 0;
 
   const sentences = [];
 
   if (isBaseline) {
-    sentences.push(
-      `At current pricing with no changes, expenses are projected to compound at ${cagrPct.toFixed(1)}% per year — ` +
-      (cagrPct === 6.5 ? 'matching the 2021–2024 organic baseline.' :
-       cagrPct < 6.5 ? 'better than the 6.5% organic baseline (2021–2024).' : 'above the 6.5% organic baseline (2021–2024).')
-    );
-    sentences.push(
-      `By 2031, projected gross revenue of ${fmt(last.gross)} minus projected expenses of ${fmt(last.expenses)} ` +
-      `leaves net income of ${fmt(last.net)}.`
-    );
+    const pace = growth.from ? ` The ${growth.from}–${growth.to} average is ${usual.toFixed(1)}%.` : '';
+    sentences.push(`If prices and renters stay as they are and expenses grow ${cagrPct.toFixed(1)}% a year, ${last.year} would bring in ${fmt(last.gross)}, cost ${fmt(last.expenses)}, and leave ${fmt(last.net)}.${pace}`);
     if (last.net < rows[0].net) {
-      sentences.push(
-        `Without a revenue increase, rising expenses will compress net income over time. ` +
-        `Raising booth rent or personal service prices would help stay ahead of the cost curve.`
-      );
+      sentences.push(`That is ${fmt(rows[0].net - last.net)} a year less than now, because expenses grow and income doesn't. Raising booth rent or service prices would offset it.`);
     }
   } else {
     if (extraRenters > 0) {
-      const newRenterAnnual = extraRenters * weeklyRent * 51;
-      sentences.push(
-        `Adding ${extraRenters} booth renter${extraRenters > 1 ? 's' : ''} at $${weeklyRent}/wk brings in ` +
-        `${fmt(newRenterAnnual)}/year in additional guaranteed booth rent income (${extraRenters} × $${weeklyRent} × 51 weeks).`
-      );
+      sentences.push(`Adding ${plural(extraRenters, 'renter')} at $${rent.usualRate}/wk brings in ${fmt(extraRenters * rent.usualRate * BH_RENT_WEEKS)} a year.`);
+    } else if (extraRenters < 0) {
+      sentences.push(`Losing ${plural(-extraRenters, 'renter')} costs about ${fmt(-extraRenters * rent.avg * BH_RENT_WEEKS)} a year.`);
     }
-    if (rentDiff > 0) {
-      const rentGainAllRenters = renterCount * rentDiff * 51;
-      sentences.push(
-        `Raising rent to $${weeklyRent}/wk adds ${fmt(rentGainAllRenters)}/year across all ${renterCount} renters ` +
-        `($${rentDiff} increase × ${renterCount} renters × 51 weeks).`
-      );
+    if (weeklyRent > 0 && renterCount > 0) {
+      sentences.push(`Raising rent $${weeklyRent}/wk for ${plural(renterCount, 'renter')} adds ${fmt(renterCount * weeklyRent * BH_RENT_WEEKS)} a year.`);
     }
     if (svcPct > 0) {
-      sentences.push(`A ${svcPct}% price increase on personal services lifts service revenue immediately in 2026.`);
+      sentences.push(`A ${svcPct}% price increase adds ${fmt(window._bhData.base.services * svcPct / 100)} a year in services, if clients stay.`);
     }
     if (growthPct > 0) {
-      sentences.push(`Compounding service growth at ${growthPct}%/year builds momentum — revenue reaches ${fmt(last.gross)} by 2031.`);
+      sentences.push(`Services are also assumed to grow ${growthPct}% a year.`);
     }
-    if (growthPct === 0) {
-      sentences.push(`Under this scenario, 2031 gross revenue is ${fmt(last.gross)}, expenses reach ${fmt(last.expenses)}, and net income is ${fmt(last.net)}.`);
-    }
-    if (cumulativeDiff > 0) {
-      sentences.push(
-        `Over 5 years, these changes generate an estimated ${fmt(cumulativeDiff)} more in cumulative net income ` +
-        `than doing nothing — roughly ${fmt(cumulativeDiff / 5)} per year on average.`
-      );
-    } else if (cumulativeDiff < 0) {
-      sentences.push(
-        `Despite the revenue changes, faster expense growth means this scenario generates ${fmt(Math.abs(cumulativeDiff))} less ` +
-        `in cumulative net income than baseline. Consider whether expense controls are achievable.`
-      );
+    sentences.push(`In ${last.year}, that would mean ${fmt(last.gross)} in revenue, ${fmt(last.expenses)} in expenses, and ${fmt(last.net)} net.`);
+    if (Math.abs(cumulativeDiff) >= 1) {
+      sentences.push(`Over five years that is ${fmt(Math.abs(cumulativeDiff))} ${cumulativeDiff > 0 ? 'more' : 'less'} than changing nothing.`);
     }
   }
 
@@ -10978,7 +10445,7 @@ function buildBhNarrative(rows, rowsBaseline, weeklyRent, renterCount, svcPct, g
     <div style="font-size:13px;color:var(--text);line-height:1.7;">${sentences.join(' ')}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:14px;padding-top:12px;border-top:1px solid var(--gold-light);">
       <div style="text-align:center;">
-        <div style="font-size:10px;color:var(--text-muted);margin-bottom:3px;">2031 Net</div>
+        <div style="font-size:10px;color:var(--text-muted);margin-bottom:3px;">${last.year} Net</div>
         <div style="font-size:15px;font-weight:800;color:${last.net >= 0 ? 'var(--success)' : 'var(--danger)'};">${fmt(last.net)}</div>
       </div>
       <div style="text-align:center;">
@@ -10986,7 +10453,7 @@ function buildBhNarrative(rows, rowsBaseline, weeklyRent, renterCount, svcPct, g
         <div style="font-size:15px;font-weight:800;color:${cumulativeDiff >= 0 ? 'var(--success)' : 'var(--danger)'};">${cumulativeDiff >= 0 ? '+' : ''}${fmt(cumulativeDiff)}</div>
       </div>
       <div style="text-align:center;">
-        <div style="font-size:10px;color:var(--text-muted);margin-bottom:3px;">2031 Gross</div>
+        <div style="font-size:10px;color:var(--text-muted);margin-bottom:3px;">${last.year} Gross</div>
         <div style="font-size:15px;font-weight:800;color:var(--plum);">${fmt(last.gross)}</div>
       </div>
     </div>
