@@ -1,7 +1,7 @@
 // Service Worker — Mane Frame Salon App
 // v9 — Stable updates, no false positives
 
-const CACHE_NAME = 'salon-books-v1798653600';
+const CACHE_NAME = 'salon-books-v1798661569';
 
 // All the files our app needs to work offline
 const FILES_TO_CACHE = [

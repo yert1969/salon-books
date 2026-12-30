@@ -304,6 +304,7 @@ const state = {
   selectedYear:      new Date().getFullYear(),
   reportType:        'daily',
   rentersWeekStart:  null,
+  rentWeekReturn:    null,  // where to go back to after logging a past week from history
   showRentersTab:    false,  // Updated by updateRentersTabVisibility() on boot
   entriesViewMode:   'daily', // 'daily', 'monthly', or 'all'
   categories:        { INCOME: [], EXPENSE: [] },
@@ -8096,6 +8097,24 @@ function rentersChangeWeek(dir) {
   renderRentersView();
 }
 
+// Log a payment for a past week straight from a renter's history. The Renters
+// screen goes back to the week it was on once the form is saved or closed.
+function logMissingWeek(renterId, weekStart, year) {
+  state.rentWeekReturn = { week: state.rentersWeekStart, renterId, year };
+  state.rentersWeekStart = weekStart;
+  openLogPaymentModal(renterId);
+}
+
+// After a rent payment is saved: refresh the screen, and reopen the renter's
+// history if that's where the payment was started.
+async function finishRentPayment(message) {
+  const back = state.rentWeekReturn;
+  closeModal(); // also restores the week
+  showToast(message);
+  await renderRentersView();
+  if (back) openRenterDetail(back.renterId, back.year);
+}
+
 function openLogPaymentModal(renterId) {
   db.renters.get(renterId).then(r => {
     if (!r) return;
@@ -8167,9 +8186,7 @@ async function saveRentPayment(renterId) {
     } else {
       await db.rentPayments.add(vacData);
     }
-    closeModal();
-    showToast('Vacation week granted 🌴');
-    renderRentersView();
+    await finishRentPayment('Vacation week granted 🌴');
     return;
   }
 
@@ -8205,9 +8222,7 @@ async function saveRentPayment(renterId) {
     });
   }
 
-  closeModal();
-  showToast('Payment saved ✓');
-  renderRentersView();
+  await finishRentPayment('Payment saved ✓');
 }
 
 async function openCatchUpModal(renterId, totalAmount, datePaid, method, notes) {
@@ -8216,11 +8231,14 @@ async function openCatchUpModal(renterId, totalAmount, datePaid, method, notes) 
   const allPmts = await db.rentPayments.where('renterId').equals(renterId).toArray();
   const paidWeeks = new Set(allPmts.map(p => p.weekStart));
 
-  // Find unpaid AND underpaid weeks going back up to 16 weeks, plus current week
+  // Find unpaid AND underpaid weeks going back up to 16 weeks, plus the chosen week.
+  // For a past week, also offer up to 16 later weeks (never past the current one).
   const unpaidWeeks = [];
   const ws = state.rentersWeekStart;
-  for (let i = 0; i < 16; i++) {
+  const thisWeek = getWeekStart(todayStr());
+  for (let i = -16; i < 16; i++) {
     const weekStart = addDays(ws, -(i * 7));
+    if (i < 0 && weekStart > thisWeek) continue;
     // Don't go before renter's start date
     if (r.startDate && weekStart < getWeekStart(r.startDate)) break;
     // Don't fill weeks after the renter left
@@ -8245,9 +8263,7 @@ async function openCatchUpModal(renterId, totalAmount, datePaid, method, notes) 
     await db.rentPayments.add({
       renterId, weekStart: ws, amount: totalAmount, datePaid, paymentMethod: method, notes,
     });
-    closeModal();
-    showToast('Payment saved ✓');
-    renderRentersView();
+    await finishRentPayment('Payment saved ✓');
     return;
   }
 
@@ -8280,7 +8296,7 @@ async function openCatchUpModal(renterId, totalAmount, datePaid, method, notes) 
   const weeksHTML = unpaidWeeks.map(w => {
     const checked = selections.includes(w.weekStart) ? 'checked' : '';
     const label = formatWeekRange(w.weekStart);
-    const statusLabel = w.weekStart === ws ? 'Current week'
+    const statusLabel = w.weekStart === ws ? (ws === getWeekStart(todayStr()) ? 'Current week' : 'Selected week')
       : w.status === 'partial' ? `Partial — ${fmt(w.paid)} of ${fmt(w.rate)} paid`
       : 'Unpaid';
     const statusColor = w.status === 'partial' ? 'color:var(--plum);' : '';
@@ -8337,6 +8353,10 @@ function updateCatchUpSummary(renterId, totalAmount) {
 
   if (totalAmount >= fullWeeksCost) {
     html += `<div style="color:var(--success);font-weight:600;text-align:center;">Covers all ${checks.length} weeks ✓</div>`;
+    const extra = totalAmount - fullWeeksCost;
+    if (checks.length > 0 && extra > 0.01) {
+      html += `<div style="font-size:12px;color:var(--text-muted);text-align:center;margin-top:4px;">${fmt(extra)} extra will be added to the last week. Select more weeks to spread it out.</div>`;
+    }
   } else {
     const shortBy = fullWeeksCost - totalAmount;
     html += `<div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
@@ -8392,6 +8412,8 @@ async function saveCatchUpPayment(renterId, totalAmount) {
       } else {
         payAmount = remaining; // Partial
       }
+      // Money beyond the selected weeks stays on the last one, so none of it is lost
+      if (i === orderedWeeks.length - 1 && remaining > w.amountDue) payAmount = remaining;
       remaining -= payAmount;
       if (payAmount <= 0) break;
 
@@ -8419,9 +8441,7 @@ async function saveCatchUpPayment(renterId, totalAmount) {
       }
     }
 
-    closeModal();
-    showToast(`${weeks.length} week${weeks.length > 1 ? 's' : ''} recorded ✓`);
-    renderRentersView();
+    await finishRentPayment(`${weeks.length} week${weeks.length > 1 ? 's' : ''} recorded ✓`);
   } catch (err) {
     console.error('Catch-up payment error:', err);
     showToast('Error saving payments');
@@ -8611,16 +8631,17 @@ function openRenterDetail(renterId, histYear) {
           <div style="font-size:14px;color:var(--text-muted);margin-left:4px;">✎</div>
         </div>`;
       } else {
-        return `<div class="renter-history-row" style="opacity:0.85;">
+        return `<div class="renter-history-row" onclick="logMissingWeek('${renterId}','${ws}',${selectedYear})" style="opacity:0.85;cursor:pointer;">
           <span style="font-size:16px;">❌</span>
           <div style="flex:1;min-width:0;">
             <div style="font-size:12px;font-weight:500;">${formatWeekRange(ws)}</div>
-            <div style="font-size:11px;color:var(--text-muted);">No payment recorded</div>
+            <div style="font-size:11px;color:var(--text-muted);">No payment recorded · Tap to log one</div>
           </div>
           <div style="text-align:right;">
             <div style="font-weight:700;color:var(--danger);font-size:13px;">−${fmt(rate)}</div>
             <div style="font-size:10px;color:var(--danger);">Missing</div>
           </div>
+          <div style="font-size:14px;color:var(--text-muted);margin-left:4px;">✎</div>
         </div>`;
       }
     }).join('');
@@ -9460,6 +9481,10 @@ function openModal(html) {
 }
 
 function closeModal() {
+  if (state.rentWeekReturn) {
+    state.rentersWeekStart = state.rentWeekReturn.week;
+    state.rentWeekReturn = null;
+  }
   document.getElementById('modal-overlay').classList.add('hidden');
   document.getElementById('modal').classList.add('hidden');
   document.getElementById('modal-content').innerHTML = '';
