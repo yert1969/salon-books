@@ -5935,6 +5935,13 @@ function rentLedger(renter, allPayments, year, beforeYear = false) {
   });
   L.due       = L.weeks.length - L.vacation;
   L.balance   = Math.round((L.expected - L.paid) * 100) / 100;
+  // A written-off balance stays on record but is no longer owed. If they pay it
+  // later, only what is still unpaid stays written off.
+  const off   = Object.entries((r.writeOff && r.writeOff.byYear) || {})
+    .filter(([y]) => !year || (beforeYear ? Number(y) < year : Number(y) === Number(year)))
+    .reduce((sum, [, amount]) => sum + amount, 0);
+  L.writtenOff = Math.min(off, Math.max(0, L.balance));
+  L.balance    = Math.round((L.balance - L.writtenOff) * 100) / 100;
   L.owes      = Math.max(0, L.balance);
   L.overpaid  = Math.max(0, -L.balance);
   L.onTimePct = L.due > 0 ? Math.round((L.ontime / L.due) * 100) : 0;
@@ -6652,7 +6659,7 @@ async function runBoothRentReport() {
       onTime: L.ontime, late: L.late, short: L.short, unpaid: L.unpaid, total: L.due, onTimePct: L.onTimePct,
       months, vacations: L.vacation, before, ahead: L.ahead,
       avgDaysToPay: paidWeeks.length ? (totalDays / paidWeeks.length).toFixed(1) : '—', currentStreak,
-      expectedAmt: L.expected, outstanding: L.owes, overpaid: L.overpaid,
+      expectedAmt: L.expected, outstanding: L.owes, overpaid: L.overpaid, writtenOff: L.writtenOff,
     };
   });
 
@@ -6663,6 +6670,7 @@ async function runBoothRentReport() {
   const grandOnTime   = renterStats.reduce((s, r) => s + r.onTime, 0);
   const grandLate     = renterStats.reduce((s, r) => s + r.late, 0);
   const grandTotal    = renterStats.reduce((s, r) => s + r.total, 0);
+  const grandWrittenOff = renterStats.reduce((s, r) => s + r.writtenOff, 0);
   const grandReceived = renterStats.reduce((s, r) => s + r.received, 0);
   const grandMissed   = renterStats.reduce((s, r) => s + r.unpaid + r.short, 0);
   const grandOnTimePct = grandTotal > 0 ? Math.round((grandOnTime / grandTotal) * 100) : 0;
@@ -6690,7 +6698,7 @@ async function runBoothRentReport() {
       <div class="report-stat"><div class="report-stat-label">Unpaid or Short</div><div class="report-stat-value ${grandMissed > 0 ? 'red' : 'green'}">${grandMissed}</div></div>
       <div class="report-stat"><div class="report-stat-label">On-Time Rate</div><div class="report-stat-value ${grandOnTimePct >= 90 ? 'green' : grandOnTimePct >= 75 ? 'gold' : 'red'}">${grandOnTimePct}%</div></div>
     </div>
-    <div style="font-size:11px;color:var(--text-muted);line-height:1.5;margin:8px 0 12px;">Counts finished weeks only, so the current week isn't owed yet. Rent received in ${year}, by payment date: <strong>${fmt(grandReceived)}</strong>. That is the figure the income reports use.</div>
+    <div style="font-size:11px;color:var(--text-muted);line-height:1.5;margin:8px 0 12px;">Counts finished weeks only, so the current week isn't owed yet. Rent received in ${year}, by payment date: <strong>${fmt(grandReceived)}</strong>. That is the figure the income reports use.${grandWrittenOff > 0 ? ` Written off and not counted as owed: <strong>${fmt(grandWrittenOff)}</strong>.` : ''}</div>
 
     ${renterStats.filter(r => r.total > 0 || r.received > 0 || r.status === 'active').map(r => `
       <div class="report-white-card">
@@ -6703,6 +6711,7 @@ async function runBoothRentReport() {
             <div style="font-size:20px;font-weight:700;color:var(--success);">${fmt(r.totalPaid)}</div>
             <div style="font-size:11px;color:var(--text-muted);">of ${fmt(r.expectedAmt)} due</div>
             ${r.outstanding > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--danger);">Outstanding: ${fmt(r.outstanding)}</div>` : ''}
+            ${r.writtenOff > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--text-muted);">Written off: ${fmt(r.writtenOff)}</div>` : ''}
             ${r.overpaid > 0 ? `<div style="font-size:12px;font-weight:600;color:var(--success);">Paid extra: +${fmt(r.overpaid)}</div>` : ''}
             ${r.ahead > 0 ? `<div style="font-size:11px;color:var(--text-muted);">+ ${fmt(r.ahead)} for later weeks</div>` : ''}
             ${Math.abs(r.before) >= 0.01 ? `<div style="font-size:12px;font-weight:600;color:${r.before > 0 ? 'var(--danger)' : 'var(--success)'};">${r.before > 0 ? `Also owes ${fmt(r.before)}` : `Paid ${fmt(-r.before)} extra`} from before ${year}</div>` : ''}
@@ -8057,6 +8066,34 @@ async function deleteRentPayment(paymentId) {
   renderRentersView();
 }
 
+// Stop counting a former renter's unpaid rent as owed. The weeks stay on record as
+// unpaid, and income doesn't change, because rent only counts as income when paid.
+async function writeOffBalance(renterId, histYear) {
+  const r = await db.renters.get(renterId);
+  const payments = await db.rentPayments.toArray();
+  if (!r || isCurrentRenter(r)) return;
+  const L = rentLedger(r, payments);
+  if (L.owes <= 0) return;
+  const ok = await confirmDialog(`Write off ${fmt(L.owes)} that ${escapeHTML(r.name)} still owes? The missed weeks stay on record. You can undo this later.`, 'Write Off Balance', 'Write Off');
+  if (!ok) { openRenterDetail(renterId, histYear); return; }
+  const byYear = {};
+  new Set(L.weeks.map(w => getWeekDue(w.ws).slice(0, 4))).forEach(y => {
+    const owes = rentLedger(r, payments, Number(y)).owes;
+    if (owes > 0) byYear[y] = owes;
+  });
+  await db.renters.update(renterId, { writeOff: { date: todayStr(), byYear } });
+  showToast('Balance written off ✓');
+  if (state.currentView === 'renters') renderRentersView();
+  openRenterDetail(renterId, histYear);
+}
+
+async function undoWriteOff(renterId, histYear) {
+  await db.renters.update(renterId, { writeOff: null });
+  showToast('Write-off undone');
+  if (state.currentView === 'renters') renderRentersView();
+  openRenterDetail(renterId, histYear);
+}
+
 function openRenterDetail(renterId, histYear) {
   db.renters.get(renterId).then(async r => {
     if (!r) return;
@@ -8076,6 +8113,7 @@ function openRenterDetail(renterId, histYear) {
     const totalExpected = L.expected, totalPaid = L.paid, outstanding = L.owes;
     const missedCount = L.unpaid, vacationCount = L.vacation, onTimeRate = L.onTimePct;
     const before = rentLedger(r, allPayments, selectedYear, true).balance;
+    const fullLedger = rentLedger(r, allPayments);
 
     // Finished weeks, plus this week and any later week already paid (not counted yet)
     const byWeek = {};
@@ -8180,13 +8218,19 @@ function openRenterDetail(renterId, histYear) {
         </div>
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
           <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">Still Owed</div>
-          <div style="font-size:15px;font-weight:700;color:${outstanding > 0 ? 'var(--danger)' : 'var(--success)'};">${outstanding > 0 ? fmt(outstanding) : '✓ All Paid'}</div>
+          <div style="font-size:15px;font-weight:700;color:${outstanding > 0 ? 'var(--danger)' : 'var(--success)'};">${outstanding > 0 ? fmt(outstanding) : L.writtenOff > 0 ? fmt(0) : '✓ All Paid'}</div>
         </div>
         <div style="background:var(--cream);border-radius:10px;padding:10px;">
           <div style="font-size:10px;color:var(--text-muted);margin-bottom:2px;">On-Time Rate</div>
           <div style="font-size:15px;font-weight:700;">${onTimeRate}%</div>
         </div>
       </div>
+      ${r.writeOff ? `
+      <div style="display:flex;align-items:center;gap:10px;background:var(--cream);border-radius:10px;padding:10px;margin-bottom:14px;font-size:13px;">
+        <div style="flex:1;">${fmt(fullLedger.writtenOff)} written off on ${formatDateDisplay(r.writeOff.date)}. It isn't counted as owed.</div>
+        <button class="btn-secondary" onclick="undoWriteOff('${r.id}',${selectedYear})">Undo</button>
+      </div>` : !current && fullLedger.owes > 0 ? `
+      <button class="btn-secondary" style="width:100%;margin-bottom:14px;" onclick="writeOffBalance('${r.id}',${selectedYear})">Write Off ${fmt(fullLedger.owes)}</button>` : ''}
 
       <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted);margin-bottom:8px;">
         ${L.ahead > 0 ? `${fmt(L.ahead)} paid for later weeks<br>` : ''}${Math.abs(before) >= 0.01 ? `${before > 0 ? `Also owes ${fmt(before)}` : `Paid ${fmt(-before)} extra`} from before ${selectedYear}<br>` : ''}${selectedYear} · ${L.weeks.length} finished weeks · ${missedCount} missing${vacationCount > 0 ? ` · 🌴 ${vacationCount} vacation` : ''}
@@ -8997,14 +9041,14 @@ function closeModal() {
 }
 
 // Custom confirmation dialog (replaces browser's confirm)
-function confirmDialog(message, title = 'Mane Frame') {
+function confirmDialog(message, title = 'Mane Frame', action = 'Delete') {
   return new Promise((resolve) => {
     openModal(`
       <h2 class="modal-title">${title}</h2>
       <div style="font-size:15px;line-height:1.6;color:var(--text);margin:20px 0;white-space:pre-line;">${message}</div>
       <div style="display:flex;gap:8px;margin-top:24px;">
         <button class="btn-secondary" style="flex:1;" onclick="window._confirmResolve(false)">Cancel</button>
-        <button class="btn-submit" style="flex:1;background:var(--danger);" onclick="window._confirmResolve(true)">Delete</button>
+        <button class="btn-submit" style="flex:1;background:var(--danger);" onclick="window._confirmResolve(true)">${action}</button>
       </div>
     `);
     
@@ -9342,7 +9386,7 @@ ${topExpenses.join('\n')}
 
 BOOTH RENTERS (${activeRenters.length} active, total weekly rent: $${totalWeeklyRent}):
 ${renterInfo.join('\n') || 'None'}
-${formerRenters.map(r => `- ${alias(r.name)}: former renter, ended ${r.endDate}, owes $${rentLedger(r, allRentPmts).owes.toFixed(2)}`).join('\n')}
+${formerRenters.map(r => `- ${alias(r.name)}: former renter, ended ${r.endDate}, owes $${rentLedger(r, allRentPmts).owes.toFixed(2)}${r.writeOff ? `, $${rentLedger(r, allRentPmts).writtenOff.toFixed(2)} written off` : ''}`).join('\n')}
 
 CLIENT BOOK (top ${clientList.length} by spend) (Client and renter names are shown as initials for privacy.):
 ${clientList.join('\n') || 'No client names tracked yet'}
